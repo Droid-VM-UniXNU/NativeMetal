@@ -286,6 +286,22 @@ public:
                                   uint32_t *out_ib2_word_offset);
     NmEmitStatus emit_ib2_call(uint32_t ib2_word_offset, uint32_t ib2_word_count);
     NmEmitStatus emit_fs_tex_indirect_load(uint32_t ib2_desc_word_offset, uint32_t num_tex);
+
+    // The bin preamble (CP_SET_AMBLE, BIN_PREAMBLE). A kernel that preempts between two tiles
+    // (KGSL, L1 preemption with skipsaverestore) does not save every register; when it comes back
+    // the CP runs this block first (Turnip tu_emit_bin_preamble). Without it the rest of the pass
+    // runs with whatever the other context left: clears aimed at system memory address 0, the
+    // direct rendering cache layout, another chicken bit table.
+    // The block holds the static registers, the tiled cache layout and every register the pass
+    // wrote so far from IB1 word `pass_first_word` on. Call it on the BR thread right before the
+    // first tile; the pass epilogue takes the block out again, before its memory is reused.
+    static constexpr uint32_t kBinPreambleMaxDwords = 1536u;
+    [[nodiscard]] bool uses_bin_preamble() const;
+    [[nodiscard]] uint32_t bin_preamble_reserve_dwords() const {
+        return uses_bin_preamble() ? kBinPreambleMaxDwords : 0u;
+    }
+    NmEmitStatus arm_bin_preamble(uint32_t pass_first_word);
+    NmEmitStatus disarm_bin_preamble();
     // Emit A740 CP_SET_DRAW_STATE for a precompiled immutable state segment (group_id 0..31)
     // enabled for BINNING|GMEM|SYSMEM with DIRTY=1 so CP always executes on bind.
     NmEmitStatus emit_draw_state_group(uint32_t group_id, uint64_t va, uint32_t dwords);
@@ -447,6 +463,7 @@ public:
         if (__builtin_expect(!in_barrier_emit_, 1)) {
             switch (opcode) {
                 case CP_NOP:
+                case CP_SET_AMBLE:
                 case CP_SET_MODE:
                 case CP_THREAD_CONTROL:
                 case CP_SET_MARKER:
@@ -838,6 +855,7 @@ private:
     // Per-generation static register tables written by ensure_a740_3d_static_init_for() after
     // SP_UPDATE_CNTL + WFI (A740/A750: raw magic + non-context regs; A8XX: Turnip
     // tu6_init_static_regs<A8XX>, non-context regs are KMD-owned on gen8).
+    template <chip CHIP> NmEmitStatus emit_bin_preamble_common_for();
     NmEmitStatus emit_a7xx_static_regs();
     NmEmitStatus emit_a750_br_static_regs();
     NmEmitStatus emit_a8xx_static_regs();
@@ -908,6 +926,7 @@ private:
     bool segment_open_ = false;
     bool hw_3d_init_emitted_ = false;
     bool ccu_cntl_emitted_ = false;
+    bool bin_preamble_armed_ = false;
     uint8_t sysmem_mrt_dirty_mask_ = 0xFFu;
     bool sysmem_fast_chain_ = false;
     uint32_t sysmem_fast_gras_sc_ = 0u;

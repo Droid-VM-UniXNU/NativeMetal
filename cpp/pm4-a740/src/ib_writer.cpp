@@ -222,6 +222,7 @@ void IbWriter::reset_scratch(uint32_t chip_id, uint32_t max_dwords) {
     segment_open_ = false;
     hw_3d_init_emitted_ = false;
     ccu_cntl_emitted_ = false;
+    bin_preamble_armed_ = false;
     sysmem_mrt_dirty_mask_ = 0xFFu;
     sysmem_fast_chain_ = false;
     sysmem_fast_gras_sc_ = 0u;
@@ -313,6 +314,7 @@ NmEmitStatus IbWriter::open_segment_for(bool is_continuation) {
     segment_open_ = true;
     hw_3d_init_emitted_ = false;
     ccu_cntl_emitted_ = false;
+    bin_preamble_armed_ = false;
     sysmem_mrt_dirty_mask_ = 0xFFu;
     sysmem_fast_chain_ = false;
     sysmem_fast_gras_sc_ = 0u;
@@ -651,6 +653,137 @@ NmEmitStatus IbWriter::emit_ib2_call(uint32_t ib2_word_offset, uint32_t ib2_word
     patch.ib2_word_count = ib2_word_count;
     batch_.ib2_patches.push_back(patch);
     return NM_EMIT_OK;
+}
+
+namespace {
+bool bin_preamble_disabled() {
+    static const bool sDisabled = []() {
+        const char *e = std::getenv("NATIVE_METAL_NO_BIN_PREAMBLE");
+        return e && e[0] != '\0' && e[0] != '0';
+    }();
+    return sDisabled;
+}
+
+// Append to `out` the register writes of words[first, end) that reach the BR pipe, in stream order.
+// Events, waits and draws are left behind: they must not run a second time.
+NmEmitStatus append_br_register_writes(const std::vector<uint32_t> &words, uint32_t first,
+                                       std::vector<uint32_t> &out) {
+    uint32_t thread = CP_SET_THREAD_BR;
+    size_t i = first;
+    while (i < words.size()) {
+        const uint32_t hdr = words[i];
+        const uint32_t type = hdr >> 28;
+        uint32_t count = 0u;
+        bool keep = false;
+        if (type == 4u) {
+            count = hdr & 0x7Fu;
+            const uint32_t reg = (hdr >> 8) & 0x3FFFFu;
+            keep = reg != REG_A6XX_SP_PS_TEXMEMOBJ_BASE; // patched in IB1 only, and written per tile
+        } else if (type == 7u) {
+            count = hdr & 0x3FFFu;
+            const uint32_t op = (hdr >> 16) & 0x7Fu;
+            if (op == CP_THREAD_CONTROL && count >= 1u && i + 1u < words.size()) {
+                thread = words[i + 1u] & CP_THREAD_CONTROL_0_THREAD__MASK;
+            }
+            keep = op == CP_CONTEXT_REG_BUNCH;
+        } else {
+            return NM_EMIT_ERR_INVALID_ARGUMENT;
+        }
+        const size_t next = i + 1u + count;
+        if (next > words.size()) return NM_EMIT_ERR_INVALID_ARGUMENT;
+        if (keep && thread != CP_SET_THREAD_BV) {
+            out.insert(out.end(), words.begin() + static_cast<ptrdiff_t>(i),
+                       words.begin() + static_cast<ptrdiff_t>(next));
+        }
+        i = next;
+    }
+    return NM_EMIT_OK;
+}
+} // namespace
+
+// What every tiled pass of a chip has in common: the registers Turnip's tu_emit_bin_preamble writes.
+template <chip CHIP>
+NmEmitStatus IbWriter::emit_bin_preamble_common_for() {
+    NmEmitStatus st = NM_EMIT_OK;
+    if constexpr (CHIP >= A8XX) {
+        st = emit_a8xx_static_regs();
+    } else {
+        st = emit_a7xx_static_regs();
+        if (st == NM_EMIT_OK && is_a750()) st = emit_a750_br_static_regs();
+    }
+    if (st != NM_EMIT_OK) return st;
+    st = emit_reg32(nm::pm4::rb_ccu_cache_cntl<CHIP>(
+        limits_.chip_id, true, is_a750() ? NM_A750_GMEM_COLOR_CCU_OFFSET : NM_A740_GMEM_COLOR_CCU_OFFSET,
+        CCU_CACHE_SIZE_EIGHTH));
+    if (st != NM_EMIT_OK) return st;
+    st = emit_a750_vpc_attr_buf(true, true);
+    if (st != NM_EMIT_OK) return st;
+    const struct fd_reg_pair begin_regs[] = {
+        RB_BUFFER_CNTL(CHIP, .dword = 0u),
+        RB_CLEAR_TARGET(CHIP, .clear_mode = CLEAR_MODE_GMEM),
+        GRAS_BIN_FOVEAT(CHIP, .dword = 0u),
+        RB_BIN_FOVEAT(CHIP, .dword = 0u),
+    };
+    for (const auto &r : begin_regs) {
+        st = emit_reg32(r);
+        if (st != NM_EMIT_OK) return st;
+    }
+    return NM_EMIT_OK;
+}
+
+bool IbWriter::uses_bin_preamble() const {
+    // The block lives behind the IB1 words like an outlined draw body does.
+    return limits_.enable_gmem_ib2 && !bin_preamble_disabled();
+}
+
+NmEmitStatus IbWriter::arm_bin_preamble(uint32_t pass_first_word) {
+    if (!uses_bin_preamble()) return NM_EMIT_OK;
+    if (!segment_open_ || batch_.segments.empty() || pass_first_word > batch_.words.size()) {
+        return NM_EMIT_ERR_INVALID_ARGUMENT;
+    }
+    // The common part depends on the chip alone; a thread meets one chip, tests meet several.
+    static thread_local uint32_t tls_chip = 0u;
+    static thread_local std::vector<uint32_t> tls_common;
+    static thread_local std::vector<uint32_t> tls_block;
+    if (tls_common.empty() || tls_chip != limits_.chip_id) {
+        IbWriter scratch{IbLimits{}};
+        scratch.reset_scratch(limits_.chip_id, kBinPreambleMaxDwords);
+        NmEmitStatus st = scratch.ensure_budget(kBinPreambleMaxDwords, 0u, 0u, NM_IB_SEG_CONTAINS_RENDER_PASS);
+        if (st != NM_EMIT_OK) return st;
+        st = NM_CHIP_DISPATCH(*this, scratch.emit_bin_preamble_common_for);
+        if (st != NM_EMIT_OK) return st;
+        tls_common = scratch.scratch_words();
+        tls_chip = limits_.chip_id;
+    }
+    tls_block = tls_common;
+    NmEmitStatus st = append_br_register_writes(batch_.words, pass_first_word, tls_block);
+    if (st != NM_EMIT_OK) return st;
+    if (tls_block.size() > kBinPreambleMaxDwords) return NM_EMIT_ERR_OUT_OF_CAPACITY;
+
+    const uint32_t count = static_cast<uint32_t>(tls_block.size());
+    uint32_t block_off = 0u;
+    st = append_ib2_block(tls_block.data(), count, &block_off);
+    if (st != NM_EMIT_OK) return st;
+    NmPm4Ib2Patch patch{};
+    patch.segment_index = batch_.segments.back().ib_index;
+    patch.ib1_word_offset = batch_.segments.back().word_count + 1u;
+    patch.ib2_word_offset = block_off;
+    patch.ib2_word_count = count;
+    const uint32_t payload[3] = {0u, 0u,
+                                 CP_SET_AMBLE_2_DWORDS(count) | CP_SET_AMBLE_2_TYPE(BIN_PREAMBLE_AMBLE_TYPE)};
+    st = emit_pkt7(CP_SET_AMBLE, payload, 3);
+    if (st != NM_EMIT_OK) return st;
+    batch_.ib2_patches.push_back(patch);
+    bin_preamble_armed_ = true;
+    return NM_EMIT_OK;
+}
+
+NmEmitStatus IbWriter::disarm_bin_preamble() {
+    if (!bin_preamble_armed_) return NM_EMIT_OK;
+    const uint32_t payload[3] = {0u, 0u, CP_SET_AMBLE_2_DWORDS(0u) | CP_SET_AMBLE_2_TYPE(BIN_PREAMBLE_AMBLE_TYPE)};
+    NmEmitStatus st = emit_pkt7(CP_SET_AMBLE, payload, 3);
+    if (st == NM_EMIT_OK) bin_preamble_armed_ = false;
+    return st;
 }
 
 NmEmitStatus IbWriter::emit_fs_tex_indirect_load(uint32_t ib2_desc_word_offset, uint32_t num_tex) {

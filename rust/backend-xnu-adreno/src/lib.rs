@@ -74,6 +74,10 @@ pub struct IbSubmitSegment<'a> {
 
 /// Exact A7XX PM4 Type-7 packet header for `CP_INDIRECT_BUFFER` (opcode `0x3f`, count `3`).
 pub const CP_INDIRECT_BUFFER_PKT7_HDR_3: u32 = 0x70bf_8003;
+/// Exact A7XX PM4 Type-7 packet header for `CP_SET_AMBLE` (opcode `0x55`, count `3`).
+pub const CP_SET_AMBLE_PKT7_HDR_3: u32 = 0x70d5_8003;
+/// `CP_SET_AMBLE` payload[2] type field of a bin preamble (`BIN_PREAMBLE_AMBLE_TYPE` << 20).
+pub const CP_SET_AMBLE_BIN_PREAMBLE: u32 = 1 << 20;
 /// Exact A7XX PM4 Type-7 packet header for `CP_SET_DRAW_STATE` (opcode `0x43`, count `3`).
 pub const CP_SET_DRAW_STATE_PKT7_HDR_3: u32 = 0x7043_8003;
 
@@ -3244,6 +3248,12 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
                                 && ib1_words[ib1_off + 2] == p.ib2_word_count
                             {
                                 Some((ib1_off - 1, ib1_off + 3))
+                            } else if ib1_off.checked_add(3).is_some_and(|e| e <= ib1_words.len())
+                                && ib1_words[ib1_off - 1] == CP_SET_AMBLE_PKT7_HDR_3
+                                && ib1_words[ib1_off + 2]
+                                    == (CP_SET_AMBLE_BIN_PREAMBLE | p.ib2_word_count)
+                            {
+                                Some((ib1_off - 1, ib1_off + 3))
                             } else if ib1_off >= 2
                                 && ib1_words[ib1_off - 2] == CP_LOAD_STATE6_FRAG_PKT7_HDR_3
                                 && (ib1_words[ib1_off - 1] & CP_LOAD_STATE6_FS_TEX_INDIRECT_MASK)
@@ -4000,6 +4010,12 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
                             let pkt_span = if ib1_off.checked_add(3).is_some_and(|e| e <= ib1_words.len())
                                 && ib1_words[ib1_off - 1] == CP_INDIRECT_BUFFER_PKT7_HDR_3
                                 && ib1_words[ib1_off + 2] == p.ib2_word_count
+                            {
+                                Some((ib1_off - 1, ib1_off + 3))
+                            } else if ib1_off.checked_add(3).is_some_and(|e| e <= ib1_words.len())
+                                && ib1_words[ib1_off - 1] == CP_SET_AMBLE_PKT7_HDR_3
+                                && ib1_words[ib1_off + 2]
+                                    == (CP_SET_AMBLE_BIN_PREAMBLE | p.ib2_word_count)
                             {
                                 Some((ib1_off - 1, ib1_off + 3))
                             } else if ib1_off >= 2
@@ -7413,6 +7429,35 @@ mod tests {
         assert!(backend
             .submit_ib_segments_with_manifest(
                 &[IbSubmitSegment { ib1_words: &ib1, ib2_words: &ib2_words, ib2_patches: &dup_patches }],
+                &[],
+                None,
+                5_000_000_000,
+            )
+            .is_err());
+
+        // A bin preamble: CP_SET_AMBLE carries the block's length and its type in one dword.
+        let ib1_amble = [CP_SET_AMBLE_PKT7_HDR_3, 0u32, 0u32, CP_SET_AMBLE_BIN_PREAMBLE | 12];
+        let amble_patch = [Ib2Patch { ib1_word_offset: 1, ib2_word_offset: 10, ib2_word_count: 12 }];
+        let fa = backend
+            .submit_ib_segments_with_manifest(
+                &[IbSubmitSegment { ib1_words: &ib1_amble, ib2_words: &ib2_words, ib2_patches: &amble_patch }],
+                &[],
+                None,
+                5_000_000_000,
+            )
+            .unwrap();
+        let sba = backend.transport().last_submitted_buffers[0];
+        let boa = backend.transport().bo_bytes(sba.handle).unwrap();
+        let word_a = |i: usize| u32::from_le_bytes(boa[i * 4..i * 4 + 4].try_into().unwrap());
+        assert_eq!(word_a(1) as u64 | (word_a(2) as u64) << 32, sba.iova + 64);
+        assert_eq!(word_a(3), CP_SET_AMBLE_BIN_PREAMBLE | 12);
+        assert_eq!(word_a(16), ib2_words[10]);
+        let _ = backend.retire(fa).unwrap();
+        // The other amble types are not blocks of ours.
+        let ib1_other = [CP_SET_AMBLE_PKT7_HDR_3, 0u32, 0u32, 12];
+        assert!(backend
+            .submit_ib_segments_with_manifest(
+                &[IbSubmitSegment { ib1_words: &ib1_other, ib2_words: &ib2_words, ib2_patches: &amble_patch }],
                 &[],
                 None,
                 5_000_000_000,

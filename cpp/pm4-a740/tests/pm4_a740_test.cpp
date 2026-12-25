@@ -17,6 +17,7 @@
 #include <initializer_list>
 #include <limits>
 #include <string>
+#include <map>
 #include <vector>
 
 #include "native_metal/command_batch.h"
@@ -9215,6 +9216,112 @@ void test_mesa_tu6_emit_flushes_barrier_and_gmem_epilogue_order() {
     }
 }
 
+// The CP_SET_AMBLE that arms a pass's bin preamble (IbWriter::arm_bin_preamble), and its block.
+struct BinPreamble {
+    uint32_t segment;
+    uint32_t packet; // word index of the packet in batch.words
+    uint32_t block_off;
+    uint32_t block_len;
+};
+
+// Take the bin preambles out of `batch`, so that what is left are the outlined draw bodies: their
+// patches go, and so does the last block when nothing follows it.
+std::vector<BinPreamble> take_bin_preambles(nm::pm4::SegmentedBatch &batch) {
+    const uint32_t amble_hdr = pm4_pkt7_hdr(static_cast<uint8_t>(CP_SET_AMBLE), 3u);
+    std::vector<BinPreamble> found;
+    std::vector<NmPm4Ib2Patch> rest;
+    for (const auto &p : batch.ib2_patches) {
+        const bool in_ib2 = (p.ib1_word_offset & 0x80000000u) != 0u;
+        const auto &seg = batch.segments[p.segment_index];
+        if (in_ib2 || batch.words[seg.word_offset + p.ib1_word_offset - 1u] != amble_hdr) {
+            rest.push_back(p);
+            continue;
+        }
+        const uint32_t pkt = seg.word_offset + p.ib1_word_offset - 1u;
+        assert(p.ib1_word_offset + 3u <= seg.word_count);
+        assert(batch.words[pkt + 3u] == (p.ib2_word_count | CP_SET_AMBLE_2_TYPE(BIN_PREAMBLE_AMBLE_TYPE)));
+        assert(p.ib2_word_offset + p.ib2_word_count <= batch.ib2_words.size());
+        found.push_back({p.segment_index, pkt, p.ib2_word_offset, p.ib2_word_count});
+    }
+    batch.ib2_patches.swap(rest);
+    if (!found.empty() && found.back().block_off + found.back().block_len == batch.ib2_words.size()) {
+        batch.ib2_words.resize(found.back().block_off);
+    }
+    return found;
+}
+
+// A kernel that preempts between tiles does not keep every register; the CP runs the bin preamble
+// when it comes back. Each tiled pass must arm one that puts the registers back, and take it out at
+// its end, because the block's memory is the submission's.
+void check_bin_preambles(const nm::pm4::SegmentedBatch &batch, uint32_t want_passes) {
+    using namespace nm::pm4;
+    const uint32_t amble_hdr = pm4_pkt7_hdr(static_cast<uint8_t>(CP_SET_AMBLE), 3u);
+    const uint32_t marker_hdr = pm4_pkt7_hdr(static_cast<uint8_t>(CP_SET_MARKER), 1u);
+    SegmentedBatch copy = batch;
+    const auto ambles = take_bin_preambles(copy);
+    assert(ambles.size() == want_passes);
+    for (const auto &a : ambles) {
+        const auto &seg = batch.segments[a.segment];
+        const uint32_t seg_end = seg.word_offset + seg.word_count;
+        // The registers of the pass, as they are on the BR pipe where the block is armed.
+        std::map<uint32_t, uint32_t> block, want;
+        auto walk = [](const uint32_t *w, uint32_t n, uint32_t stop, std::map<uint32_t, uint32_t> &regs, bool only_regs) {
+            uint32_t thread = CP_SET_THREAD_BR;
+            for (uint32_t i = 0u; i < n && i < stop;) {
+                const uint32_t type = w[i] >> 28;
+                assert(type == 4u || type == 7u);
+                const uint32_t cnt = w[i] & (type == 4u ? 0x7Fu : 0x3FFFu);
+                assert(i + 1u + cnt <= n);
+                const uint32_t op = (w[i] >> 16) & 0x7Fu;
+                if (type == 7u && op == CP_THREAD_CONTROL) thread = w[i + 1u] & CP_THREAD_CONTROL_0_THREAD__MASK;
+                if (only_regs && type == 7u) assert(op == CP_CONTEXT_REG_BUNCH || op == CP_WAIT_FOR_IDLE);
+                if (thread != CP_SET_THREAD_BV) {
+                    if (type == 4u) {
+                        const uint32_t reg = (w[i] >> 8) & 0x3FFFFu;
+                        for (uint32_t k = 0u; k < cnt; ++k) regs[reg + k] = w[i + 1u + k];
+                    } else if (op == CP_CONTEXT_REG_BUNCH) {
+                        for (uint32_t k = 0u; k + 1u < cnt; k += 2u) regs[w[i + 1u + k]] = w[i + 2u + k];
+                    }
+                }
+                i += 1u + cnt;
+            }
+        };
+        walk(batch.ib2_words.data() + a.block_off, a.block_len, a.block_len, block, true);
+        walk(batch.words.data() + seg.word_offset, seg.word_count, a.packet - seg.word_offset, want, false);
+        for (const auto &[reg, val] : want) {
+            if (reg == REG_A6XX_SP_PS_TEXMEMOBJ_BASE || reg == REG_A6XX_SP_PS_TEXMEMOBJ_BASE + 1u) continue;
+            // Stream out: the epilogue of the pass before leaves it on, and no pass uses it.
+            if (reg == static_cast<uint32_t>(VPC_SO_OVERRIDE(A7XX, .disable = true).reg)) continue;
+            const auto it = block.find(reg);
+            if (it != block.end() && it->second != val) {
+                std::fprintf(stderr, "bin preamble: reg 0x%x is 0x%x, the pass has 0x%x\n", reg, it->second, val);
+            }
+            assert(it == block.end() || it->second == val);
+        }
+        // What the faults on the Adreno 750 were about: a clear after a preemption goes to GMEM.
+        const uint32_t clear_reg = static_cast<uint32_t>(RB_CLEAR_TARGET(A7XX, .clear_mode = CLEAR_MODE_GMEM).reg);
+        assert(block.count(clear_reg) == 1u && want.count(clear_reg) == 1u);
+        assert(block[clear_reg] == static_cast<uint32_t>(RB_CLEAR_TARGET(A7XX, .clear_mode = CLEAR_MODE_GMEM).value));
+        // Armed before the pass's first tile end, taken out after its last one.
+        uint32_t last_end = 0u, disarm = 0u;
+        for (uint32_t i = a.packet + 4u; i < seg_end && disarm == 0u;) {
+            const uint32_t type = batch.words[i] >> 28;
+            const uint32_t cnt = batch.words[i] & (type == 4u ? 0x7Fu : 0x3FFFu);
+            if (batch.words[i] == marker_hdr &&
+                (batch.words[i + 1u] & A6XX_CP_SET_MARKER_0_MODE__MASK) == A6XX_CP_SET_MARKER_0_MODE(RM6_BIN_RENDER_END)) {
+                last_end = i;
+            }
+            if (batch.words[i] == amble_hdr) {
+                assert(batch.words[i + 1u] == 0u && batch.words[i + 2u] == 0u);
+                assert(batch.words[i + 3u] == CP_SET_AMBLE_2_TYPE(BIN_PREAMBLE_AMBLE_TYPE));
+                disarm = i;
+            }
+            i += 1u + cnt;
+        }
+        assert(last_end != 0u && disarm > last_end);
+    }
+}
+
 void test_nm02_gmem_ib2_outlining_and_guardrails() {
     constexpr uint64_t as_gen = 99;
     const uint32_t ib2_hdr = pm4_pkt7_hdr(static_cast<uint8_t>(CP_INDIRECT_BUFFER), 3u);
@@ -9415,6 +9522,9 @@ void test_nm02_gmem_ib2_outlining_and_guardrails() {
         nm::pm4::SegmentedBatch b_ib2{};
         assert(nm::pm4::emit_command_batch(bytes.data(), bytes.size(), as_gen, lim_ib2, b_ib2) == NM_EMIT_OK);
         assert(b_ib2.segments.size() == 1u);
+        check_bin_preambles(b_ib2, 1u);
+        const nm::pm4::SegmentedBatch b_whole = b_ib2;
+        take_bin_preambles(b_ib2);
         assert(b_ib2.ib2_words.size() > 8u);
         assert(b_ib2.ib2_patches.size() == plan.total_tiles);
         assert(b_ib2.words.size() < b_inline.words.size());
@@ -9440,12 +9550,31 @@ void test_nm02_gmem_ib2_outlining_and_guardrails() {
         NmPm4EmitConfig cfg{65536, 256, 1024, 128, NM_ADRENO740_CHIP_ID, NM_PM4_EMIT_FLAG_GMEM_IB2};
         NmPm4SegmentedResult res{};
         assert(nm_pm4_a740_emit_batch(bytes.data(), bytes.size(), as_gen, &cfg, &res) == NM_EMIT_OK);
-        assert(res.ib2_word_count == b_ib2.ib2_words.size());
-        assert(res.ib2_patch_count == plan.total_tiles);
+        assert(res.ib2_word_count == b_whole.ib2_words.size());
+        assert(res.ib2_patch_count == plan.total_tiles + 1u);
         std::vector<uint8_t> rd;
-        assert(nm::pm4::serialize_segmented_batch_to_rd(b_ib2, 0x0000000105000000ULL, rd) == NM_EMIT_OK);
-        assert(rd.size() > (seg.word_count + b_ib2.ib2_words.size()) * 4u);
+        assert(nm::pm4::serialize_segmented_batch_to_rd(b_whole, 0x0000000105000000ULL, rd) == NM_EMIT_OK);
+        assert(rd.size() > (seg.word_count + b_whole.ib2_words.size()) * 4u);
         nm_pm4_a740_result_free(&res);
+
+        // The same pass with the visibility streams on, binned on BV beside the BR pipe where the
+        // chip can: the block must hold what BR has, not what BV was told.
+        std::vector<uint32_t> chips = {NM_ADRENO740_CHIP_ID, NM_ADRENO750_CHIP_ID};
+#if NM_PM4_ENABLE_A8XX
+        chips.push_back(NM_ADRENO830_CHIP_ID);
+        chips.push_back(NM_ADRENO840_CHIP_ID);
+#endif
+        for (const uint32_t chip : chips) {
+            nm::pm4::IbLimits lim_vsc = lim_ib2;
+            lim_vsc.chip_id = chip;
+            lim_vsc.vsc_bo_va = 0x0000000200000000ULL;
+            lim_vsc.vsc_bo_bytes = NM_A750_VSC_CB_MIN_BO_BYTES;
+            nm::pm4::SegmentedBatch b_vsc{};
+            assert(nm::pm4::emit_command_batch(bytes.data(), bytes.size(), as_gen, lim_vsc, b_vsc) == NM_EMIT_OK);
+            check_bin_preambles(b_vsc, 1u);
+            const auto pre = take_bin_preambles(b_vsc);
+            std::printf("PASS: bin preamble on chip 0x%x: %u dwords\n", chip, pre.at(0).block_len);
+        }
     }
 
     // 2. Two distinct multi-tile GMEM passes in ONE segment -> 2 distinct IB2 bodies, all patched.
@@ -9459,12 +9588,15 @@ void test_nm02_gmem_ib2_outlining_and_guardrails() {
         nm::pm4::SegmentedBatch batch{};
         assert(nm::pm4::emit_command_batch(bytes.data(), bytes.size(), as_gen, lim, batch) == NM_EMIT_OK);
         assert(batch.segments.size() == 1u);
+        check_bin_preambles(batch, 2u);
+        const nm::pm4::SegmentedBatch whole = batch;
+        take_bin_preambles(batch);
         assert(batch.ib2_patches.size() == static_cast<size_t>(plan.total_tiles) * 2u);
         const uint32_t off0 = batch.ib2_patches[0].ib2_word_offset;
         const uint32_t off1 = batch.ib2_patches[plan.total_tiles].ib2_word_offset;
         assert(off0 == 0u && off1 > 0u && off1 < batch.ib2_words.size());
         std::vector<uint8_t> rd;
-        assert(nm::pm4::serialize_segmented_batch_to_rd(batch, 0x0000000106000000ULL, rd) == NM_EMIT_OK);
+        assert(nm::pm4::serialize_segmented_batch_to_rd(whole, 0x0000000106000000ULL, rd) == NM_EMIT_OK);
     }
 
     // 3. Non-zero segment_index IB2: tight max_dwords_per_ib forces pass 2 into segment 1!
@@ -9479,7 +9611,10 @@ void test_nm02_gmem_ib2_outlining_and_guardrails() {
         lim_probe.enable_gmem_ib2 = true;
         nm::pm4::SegmentedBatch b1{};
         assert(nm::pm4::emit_command_batch(one_pass.data(), one_pass.size(), as_gen, lim_probe, b1) == NM_EMIT_OK);
-        const uint32_t single_seg_dw = b1.segments[0].word_count + static_cast<uint32_t>(b1.ib2_words.size()) + 400u;
+        const uint32_t preamble_len = take_bin_preambles(b1).at(0).block_len;
+        const uint32_t single_seg_dw = b1.segments[0].word_count + static_cast<uint32_t>(b1.ib2_words.size()) + 400u +
+                                       nm::pm4::IbWriter::kBinPreambleMaxDwords;
+        assert(preamble_len <= nm::pm4::IbWriter::kBinPreambleMaxDwords);
 
         nm::pm4::IbLimits lim_split{};
         lim_split.max_dwords_per_ib = single_seg_dw;
@@ -9487,6 +9622,9 @@ void test_nm02_gmem_ib2_outlining_and_guardrails() {
         nm::pm4::SegmentedBatch b_split{};
         assert(nm::pm4::emit_command_batch(bytes.data(), bytes.size(), as_gen, lim_split, b_split) == NM_EMIT_OK);
         assert(b_split.segments.size() == 2u);
+        check_bin_preambles(b_split, 2u);
+        const nm::pm4::SegmentedBatch split_whole = b_split;
+        take_bin_preambles(b_split);
         uint32_t seg0_patches = 0u, seg1_patches = 0u;
         for (const auto &p : b_split.ib2_patches) {
             const auto &seg = b_split.segments[p.segment_index];
@@ -9497,7 +9635,7 @@ void test_nm02_gmem_ib2_outlining_and_guardrails() {
         }
         assert(seg0_patches == plan.total_tiles && seg1_patches == plan.total_tiles);
         std::vector<uint8_t> rd;
-        assert(nm::pm4::serialize_segmented_batch_to_rd(b_split, 0x0000000107000000ULL, rd) == NM_EMIT_OK);
+        assert(nm::pm4::serialize_segmented_batch_to_rd(split_whole, 0x0000000107000000ULL, rd) == NM_EMIT_OK);
     }
 
     // 4. 1-tile pass & multi-tile tiny (<= 8 dw) body stay inline (zero IB2 words/patches).
@@ -9510,6 +9648,8 @@ void test_nm02_gmem_ib2_outlining_and_guardrails() {
         lim.enable_gmem_ib2 = true;
         nm::pm4::SegmentedBatch b1{};
         assert(nm::pm4::emit_command_batch(bytes_1tile.data(), bytes_1tile.size(), as_gen, lim, b1) == NM_EMIT_OK);
+        check_bin_preambles(b1, 1u);
+        take_bin_preambles(b1);
         assert(b1.ib2_words.empty() && b1.ib2_patches.empty());
 
         NmA740GmemTilePlan ptiny{};
@@ -9517,6 +9657,7 @@ void test_nm02_gmem_ib2_outlining_and_guardrails() {
         assert(ptiny.total_tiles >= 2u);
         nm::pm4::SegmentedBatch btiny{};
         assert(nm::pm4::emit_command_batch(bytes_tiny.data(), bytes_tiny.size(), as_gen, lim, btiny) == NM_EMIT_OK);
+        take_bin_preambles(btiny);
         assert(btiny.ib2_words.empty() && btiny.ib2_patches.empty());
     }
 
@@ -9542,6 +9683,7 @@ void test_nm02_gmem_ib2_outlining_and_guardrails() {
         nm::pm4::SegmentedBatch b_fused{};
         assert(nm::pm4::emit_command_batch(bytes_fused.data(), bytes_fused.size(), as_gen, lim, b_fused) == NM_EMIT_OK);
         assert(b_fused.segments.size() == 1u);
+        assert(take_bin_preambles(b_fused).size() == 1u);
         assert(b_fused.ib2_patches.size() == plan.total_tiles);
         assert(b_fused.ib2_words.size() > 8u);
     }
@@ -9665,6 +9807,9 @@ void test_nm02_gmem_ib2_outlining_and_guardrails() {
         nm::pm4::SegmentedBatch batch{};
         assert(nm::pm4::emit_command_batch(bytes.data(), bytes.size(), as_gen, lim, batch) == NM_EMIT_OK);
         assert(batch.segments.size() == 1u);
+        check_bin_preambles(batch, 1u);
+        const nm::pm4::SegmentedBatch whole = batch;
+        take_bin_preambles(batch);
         // Must STAY in GMEM + IB2. With zero-split inline IB2 FB-load (default), the SB6_FS_TEX
         // load is spliced once into the single body IB2 (1 CP_INDIRECT_BUFFER patch per tile +
         // 2 IB2-in-IB2 patches for CP_LOAD_STATE6_FRAG and SP_PS_TEXMEMOBJ_BASE). With
@@ -9695,7 +9840,7 @@ void test_nm02_gmem_ib2_outlining_and_guardrails() {
         assert(desc_off < 320u);
         // Verify .rd serialization passes with all 3 patch kinds!
         std::vector<uint8_t> rd;
-        assert(nm::pm4::serialize_segmented_batch_to_rd(batch, 0x0000000108000000ULL, rd) == NM_EMIT_OK);
+        assert(nm::pm4::serialize_segmented_batch_to_rd(whole, 0x0000000108000000ULL, rd) == NM_EMIT_OK);
         assert(rd.size() > 4096u);
         if (const char *rd_path = std::getenv("NM_OPT_NM1_RD")) {
             FILE *f = std::fopen(rd_path, "wb");
@@ -11027,6 +11172,7 @@ void test_packed16_pixel_formats() {
         lim.enable_gmem_ib2 = true;
         nm::pm4::SegmentedBatch batch{};
         assert(nm::pm4::emit_command_batch(bytes.data(), bytes.size(), as_gen, lim, batch) == NM_EMIT_OK);
+        take_bin_preambles(batch);
         assert(batch.ib2_words.size() >= 16u);
         const uint32_t tex0 = batch.ib2_words[batch.ib2_words.size() - 16u];
         const uint32_t fmt = field(tex0, A6XX_TEX_MEMOBJ_0_FMT__MASK, A6XX_TEX_MEMOBJ_0_FMT__SHIFT);

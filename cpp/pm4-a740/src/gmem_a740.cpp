@@ -3734,6 +3734,10 @@ static NmEmitStatus emit_gmem_pass_epilogue_for(IbWriter &writer) {
     NmEmitStatus st = writer.emit_a740_barrier(true, true, true);
     if (st != NM_EMIT_OK) return st;
 
+    // No tile left to come back to.
+    st = writer.disarm_bin_preamble();
+    if (st != NM_EMIT_OK) return st;
+
     // Disable IB2 skip and restore VPC_SO_OVERRIDE before leaving GMEM pass.
     const uint32_t skip_off = 0u;
     st = writer.emit_pkt7(CP_SKIP_IB2_ENABLE_GLOBAL, &skip_off, 1);

@@ -6866,9 +6866,10 @@ static NmEmitStatus emit_command_batch_opts_for(const uint8_t *batch_bytes, size
                             const uint64_t prof_subtile_dw =
                                 (prof_is_armed() && !body_fb_load_offsets.empty() && gmem_active_tiles >= 16u) ? 64ULL : 0ULL;
                             const uint32_t req_ib1 = static_cast<uint32_t>(
-                                gmem_budget.ib1_words + 74ULL + hoisted_fence_dw + vsc_overhead_dw + oq_gmem_dw + gmem_lrz_dw + prof_subtile_dw);
+                                gmem_budget.ib1_words + 82ULL + hoisted_fence_dw + vsc_overhead_dw + oq_gmem_dw + gmem_lrz_dw + prof_subtile_dw);
                             const uint32_t req_ib2 = static_cast<uint32_t>(
-                                gmem_budget.ib2_words + sds_pool_ib2_dw + vsc_bin_ib2_dw);
+                                gmem_budget.ib2_words + sds_pool_ib2_dw + vsc_bin_ib2_dw +
+                                writer.bin_preamble_reserve_dwords());
                             // If CCU is currently in GMEM mode from the prior pass and this pass
                             // requires a segment split, flush the GMEM epilogue onto the closing
                             // segment BEFORE splitting so no IB1 ever ends in GMEM CCU mode!
@@ -6966,6 +6967,7 @@ static NmEmitStatus emit_command_batch_opts_for(const uint8_t *batch_bytes, size
                             // Use the merged fetch mask, not barriers alone, to order A830 fetches.
                             const bool gmem_fb_order = raster_order_feedback ||
                                 (CHIP >= A8XX && gmem_fb_fetch_mask != 0u);
+                            const uint32_t gmem_pass_first_word = writer.word_count();
                             st = emit_gmem_pass_preamble(writer, rp, plan, gmem_fb_order, gmem_ccu_active,
                                                          sep_stencil_ptr, cb_pass);
                             if (st != NM_EMIT_OK) return st;
@@ -7474,6 +7476,8 @@ static NmEmitStatus emit_command_batch_opts_for(const uint8_t *batch_bytes, size
                                 (prof_is_armed() && has_body_fb_loads && gmem_active_tiles >= 16u)
                                     ? (gmem_active_tiles / 2u)
                                     : UINT32_MAX;
+                            st = writer.arm_bin_preamble(gmem_pass_first_word);
+                            if (st != NM_EMIT_OK) return st;
                             for (uint32_t ty = 0; ty < plan.tile_count_y; ++ty) {
                                 for (uint32_t ix = 0; ix < plan.tile_count_x; ++ix) {
                                     const uint32_t tx = (ty & 1u) ? (plan.tile_count_x - 1u - ix) : ix;
@@ -7752,6 +7756,8 @@ static NmEmitStatus emit_command_batch_opts_for(const uint8_t *batch_bytes, size
                     const NmRenderPassBeginPayload &clear_prepass_rp = pre_plan.rp;
                     const NmA740GmemTilePlan &clear_prepass_plan = pre_plan.tile_plan;
                     const uint32_t clear_prepass_dwords = pre_plan.est_dwords;
+                    const uint32_t clear_prepass_ib2_dwords =
+                        need_msaa_gmem_clear_prepass ? writer.bin_preamble_reserve_dwords() : 0u;
 
                     // Before entering a Sysmem render pass (native or GMEM->Sysmem fallback),
                     // look ahead to NM_CMD_END_PASS, pack optional SYSMEM SB6_FS_TEX descriptors
@@ -7819,7 +7825,7 @@ static NmEmitStatus emit_command_batch_opts_for(const uint8_t *batch_bytes, size
                                 static_cast<uint32_t>(unseen_bos.size()),
                                 pass_relocs,
                                 NM_IB_SEG_CONTAINS_RENDER_PASS,
-                                static_cast<uint32_t>(sys_fb_desc_words.size()));
+                                static_cast<uint32_t>(sys_fb_desc_words.size()) + clear_prepass_ib2_dwords);
                             if (st != NM_EMIT_OK) return st;
                         }
                     }
@@ -7834,7 +7840,7 @@ static NmEmitStatus emit_command_batch_opts_for(const uint8_t *batch_bytes, size
                                                   (need_sys_pre_fb_barrier ? 16u : 0u),
                                               count_new_bos_for(writer, ci) + oq_extra_bo, n_relocs,
                                               NM_IB_SEG_CONTAINS_RENDER_PASS,
-                                              static_cast<uint32_t>(sys_fb_desc_words.size()));
+                                              static_cast<uint32_t>(sys_fb_desc_words.size()) + clear_prepass_ib2_dwords);
                     if (st != NM_EMIT_OK) return st;
                     st = writer.begin_pass(pass_id, unsplittable);
                     if (st != NM_EMIT_OK) return st;
@@ -7872,7 +7878,10 @@ static NmEmitStatus emit_command_batch_opts_for(const uint8_t *batch_bytes, size
                             pre_plan.has_sep_stencil ? &pre_plan.sep_stencil : nullptr;
                         st = writer.ensure_a740_3d_static_init();
                         if (st != NM_EMIT_OK) return st;
+                        const uint32_t prepass_first_word = writer.word_count();
                         st = emit_gmem_pass_preamble(writer, clear_prepass_rp, clear_prepass_plan, false, false, pre_sep_ptr);
+                        if (st != NM_EMIT_OK) return st;
+                        st = writer.arm_bin_preamble(prepass_first_word);
                         if (st != NM_EMIT_OK) return st;
                         for (uint32_t ty = 0; ty < clear_prepass_plan.tile_count_y; ++ty) {
                             for (uint32_t ix = 0; ix < clear_prepass_plan.tile_count_x; ++ix) {
@@ -11272,6 +11281,7 @@ NmEmitStatus serialize_segmented_batch_to_rd(const SegmentedBatch &batch,
     uint64_t cur_va = base_ib_va;
     std::vector<std::pair<uint64_t, uint32_t>> cs_entries;
     const uint32_t ib2_pkt7_hdr = pm4_pkt7_hdr(static_cast<uint8_t>(CP_INDIRECT_BUFFER), 3u);
+    const uint32_t amble_pkt7_hdr = pm4_pkt7_hdr(static_cast<uint8_t>(CP_SET_AMBLE), 3u);
     const uint32_t load_tex_pkt7_hdr = pm4_pkt7_hdr(static_cast<uint8_t>(CP_LOAD_STATE6_FRAG), 3u);
     const uint32_t ps_tex_base_pkt4_hdr = pm4_pkt4_hdr(REG_A6XX_SP_PS_TEXMEMOBJ_BASE, 2u);
     const uint32_t load_tex_state_mask =
@@ -11379,10 +11389,12 @@ NmEmitStatus serialize_segmented_batch_to_rd(const SegmentedBatch &batch,
                 uint32_t pkt_start = 0u, pkt_end = 0u;
                 bool ok = false;
                 if (static_cast<uint64_t>(p->ib1_word_offset) + 3ULL <= seg.word_count &&
-                    prev1 == ib2_pkt7_hdr) {
+                    (prev1 == ib2_pkt7_hdr || prev1 == amble_pkt7_hdr)) {
                     uint32_t sz_w = 0u;
                     std::memcpy(&sz_w, bo_data.data() + (p->ib1_word_offset + 2u) * 4u, 4u);
-                    if (sz_w == p->ib2_word_count) {
+                    const uint32_t want_w = p->ib2_word_count |
+                        (prev1 == amble_pkt7_hdr ? CP_SET_AMBLE_2_TYPE(BIN_PREAMBLE_AMBLE_TYPE) : 0u);
+                    if (sz_w == want_w) {
                         pkt_start = p->ib1_word_offset - 1u;
                         pkt_end = p->ib1_word_offset + 3u;
                         ok = true;

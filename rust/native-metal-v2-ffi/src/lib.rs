@@ -1977,7 +1977,7 @@ pub extern "C" fn nm_v2_device_create(
             Err(backend_xnu_adreno::XnuAdrenoError::UnsupportedChip(chip_id)) => {
                 eprintln!(
                     "[NM-V2-RUST] device_create: chip 0x{chip_id:08x} is not driven by this build \
-                     (Adreno 830 needs the pm4 emitter built with NM_PM4_ENABLE_A8XX=1)"
+                     (Adreno 830 and 840 need the pm4 emitter built with NM_PM4_ENABLE_A8XX=1)"
                 );
                 return NM_V2_ERR_UNSUPPORTED;
             }

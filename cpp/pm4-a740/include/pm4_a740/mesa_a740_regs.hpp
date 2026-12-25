@@ -60,10 +60,10 @@ struct fd_reg_pair {
 #pragma GCC diagnostic pop
 #endif
 
-// Adreno 830 (A8XX) bring-up switch. Off (default): every NM_CHIP_DISPATCH compiles straight to
-// the A7XX instantiation, so A740/A750 builds carry no A8XX code and no per-call chip branch.
+// The A8XX chips (Adreno 830, 840). On by default in this fork: one bundle serves every chip and picks the layout by the chip id the
+// kernel reports. 0: every NM_CHIP_DISPATCH compiles straight to the A7XX instantiation, with no A8XX code and no branch.
 #ifndef NM_PM4_ENABLE_A8XX
-#define NM_PM4_ENABLE_A8XX 0
+#define NM_PM4_ENABLE_A8XX 1
 #endif
 
 // Call `fn<CHIP>(args...)` for the register layout of the chip `writer` (an IbWriter) emits for.

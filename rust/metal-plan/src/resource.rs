@@ -345,6 +345,8 @@ pub struct ResourceLeaseSet {
     /// Optional monotonic device-wide Bloom filter recording every imported root BO and view
     /// `token.id`, allowing 0-lock fast return in `nm_v2_batch_import_roots` for non-imported batches.
     global_import_filter: Option<Arc<AtomicBloom128K>>,
+    /// Command buffers in a row that needed little of an oversized set.
+    cold_clears: u32,
 }
 
 impl Default for ResourceLeaseSet {
@@ -361,6 +363,7 @@ impl Default for ResourceLeaseSet {
             global_write_filter: None,
             may_contain_imported: false,
             global_import_filter: None,
+            cold_clears: 0,
         }
     }
 }
@@ -379,6 +382,7 @@ impl ResourceLeaseSet {
             global_write_filter: None,
             may_contain_imported: false,
             global_import_filter: None,
+            cold_clears: 0,
         }
     }
 
@@ -635,13 +639,14 @@ impl ResourceLeaseSet {
     pub fn clear(&mut self) {
         let prev_len = self.entries.len();
         self.entries.clear();
-        if self.index.capacity() > 4096 && prev_len < 512 {
+        let oversized = self.index.capacity() > 4096 || self.entries.capacity() > 8192;
+        self.cold_clears = if oversized && prev_len < 512 { self.cold_clears + 1 } else { 0 };
+        if self.cold_clears > crate::batch_builder::COLD_RESETS_BEFORE_SHRINK {
+            self.cold_clears = 0;
             self.index = FxHashMap::with_capacity_and_hasher(512, Default::default());
+            self.entries.shrink_to(1024);
         } else if !self.index.is_empty() {
             self.index.clear();
-        }
-        if self.entries.capacity() > 8192 && prev_len < 1024 {
-            self.entries.shrink_to(1024);
         }
         self.tx_active = false;
         self.tx_entry_start = 0;
@@ -2170,11 +2175,14 @@ pub struct ResolvedBatchMeta {
     pub explicit_ubwc: FxHashMap<u64, ExplicitUbwcMeta>,
     pub ubwc_flag_init: FxHashMap<u64, UbwcFlagInitTarget>,
     pub written_view_roots: Vec<(u64, NmResourceToken)>,
+    /// Command buffers in a row that needed less than a quarter of an oversized snapshot.
+    cold_clears: u32,
 }
 
 impl ResolvedBatchMeta {
     #[inline]
     pub fn clear(&mut self) {
+        let used = self.alias_domains.len();
         self.can_unlock = false;
         self.alias_domains.clear();
         self.flags_hints.clear();
@@ -2189,10 +2197,16 @@ impl ResolvedBatchMeta {
             self.ubwc_flag_init.clear();
         }
         self.written_view_roots.clear();
-        if self.alias_domains.capacity() > 8192 {
-            self.alias_domains.shrink_to(2048);
-            self.flags_hints.shrink_to(2048);
-            self.descriptors.shrink_to(2048);
+        if self.alias_domains.capacity() > 8192 && used.saturating_mul(4) < self.alias_domains.capacity() {
+            self.cold_clears += 1;
+            if self.cold_clears > crate::batch_builder::COLD_RESETS_BEFORE_SHRINK {
+                self.cold_clears = 0;
+                self.alias_domains.shrink_to(2048);
+                self.flags_hints.shrink_to(2048);
+                self.descriptors.shrink_to(2048);
+            }
+        } else {
+            self.cold_clears = 0;
         }
         if self.written_view_roots.capacity() > 2048 {
             self.written_view_roots.shrink_to(256);

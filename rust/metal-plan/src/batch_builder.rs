@@ -351,6 +351,7 @@ struct PlanArenas {
     spare_ops: Vec<PlannedOp>,
     spare_pass_ids: Vec<u32>,
     recent_render_pipelines: RecentRenderPipelines,
+    arena_use: ArenaUse,
 }
 
 /// Arena lengths captured at the start of `run_transactional`, restored on rollback.
@@ -369,17 +370,48 @@ struct ArenaMark {
     tokens: usize,
 }
 
-/// A pooled plan keeps at most this many bytes per arena across `reset_for_reuse`; a larger one
-/// (left by an unusually big command buffer) is shrunk so one spike does not pin memory forever.
+/// A pooled arena larger than this is given back once `COLD_RESETS_BEFORE_SHRINK` command buffers in
+/// a row had no use for it: one unusually big command buffer does not pin its memory, and an app that
+/// fills a big one every frame does not grow it from nothing every frame.
 const MAX_RETAINED_ARENA_BYTES: usize = 2 * 1024 * 1024;
+pub(crate) const COLD_RESETS_BEFORE_SHRINK: u32 = 64;
 const MAX_SPARE_COLOR_VECS: usize = 8;
 
-#[inline]
-fn clear_and_cap<T>(v: &mut Vec<T>) {
-    v.clear();
-    let elem = core::mem::size_of::<T>().max(1);
-    if v.capacity().saturating_mul(elem) > MAX_RETAINED_ARENA_BYTES {
-        v.shrink_to(MAX_RETAINED_ARENA_BYTES / elem / 2);
+/// Whether the arenas of a pooled object are too large for what the last command buffers put in them.
+#[derive(Debug, Default)]
+pub(crate) struct ArenaUse {
+    cold_resets: u32,
+    oversized: bool,
+    used: bool,
+}
+
+impl ArenaUse {
+    /// Empties `v`, and gives back a large allocation that has not been needed for a while.
+    #[inline]
+    pub(crate) fn clear<T>(&mut self, v: &mut Vec<T>) {
+        let len = v.len();
+        v.clear();
+        let elem = core::mem::size_of::<T>().max(1);
+        if v.capacity().saturating_mul(elem) > MAX_RETAINED_ARENA_BYTES {
+            self.oversized = true;
+            if len.saturating_mul(4) >= v.capacity() {
+                self.used = true;
+            } else if self.cold_resets >= COLD_RESETS_BEFORE_SHRINK {
+                v.shrink_to(MAX_RETAINED_ARENA_BYTES / elem / 2);
+            }
+        }
+    }
+
+    /// Call when every arena of one reset went through `clear`.
+    #[inline]
+    pub(crate) fn finish(&mut self) {
+        self.cold_resets = if self.oversized && !self.used && self.cold_resets < COLD_RESETS_BEFORE_SHRINK {
+            self.cold_resets + 1
+        } else {
+            0
+        };
+        self.oversized = false;
+        self.used = false;
     }
 }
 
@@ -421,20 +453,21 @@ impl PlanArenas {
                 self.spare_color_vecs.push(pd.color_attachments);
             }
         }
-        clear_and_cap(&mut self.pass_descs);
-        clear_and_cap(&mut self.render_pipelines);
-        clear_and_cap(&mut self.inline_render_pipelines);
+        self.arena_use.clear(&mut self.pass_descs);
+        self.arena_use.clear(&mut self.render_pipelines);
+        self.arena_use.clear(&mut self.inline_render_pipelines);
         self.recent_render_pipelines = RecentRenderPipelines::default();
-        clear_and_cap(&mut self.compute_pipelines);
-        clear_and_cap(&mut self.viewports);
-        clear_and_cap(&mut self.vb_bindings);
-        clear_and_cap(&mut self.vb_sizes);
-        clear_and_cap(&mut self.vb_attrs);
-        clear_and_cap(&mut self.bytes);
-        clear_and_cap(&mut self.resource_refs);
-        clear_and_cap(&mut self.tokens);
-        clear_and_cap(&mut self.spare_ops);
-        clear_and_cap(&mut self.spare_pass_ids);
+        self.arena_use.clear(&mut self.compute_pipelines);
+        self.arena_use.clear(&mut self.viewports);
+        self.arena_use.clear(&mut self.vb_bindings);
+        self.arena_use.clear(&mut self.vb_sizes);
+        self.arena_use.clear(&mut self.vb_attrs);
+        self.arena_use.clear(&mut self.bytes);
+        self.arena_use.clear(&mut self.resource_refs);
+        self.arena_use.clear(&mut self.tokens);
+        self.arena_use.clear(&mut self.spare_ops);
+        self.arena_use.clear(&mut self.spare_pass_ids);
+        self.arena_use.finish();
     }
 }
 
@@ -890,7 +923,7 @@ impl CommandPlan {
         self.active_pass_id = 0;
         self.next_pass_id = 1;
         self.active_pass_desc = None;
-        clear_and_cap(&mut self.ops);
+        self.arenas.arena_use.clear(&mut self.ops);
         self.arenas.clear();
         self.explicit_leases.clear();
         self.pass_use_resources.clear();
@@ -1377,6 +1410,24 @@ impl CommandPlan {
                 access_mask: access_mask & (0xFFFF | USE_RESOURCE_STAGE_COMPUTE),
             });
         }
+    }
+
+    /// `use_resource` for a list of resources with one access mask.
+    pub fn use_resources(&mut self, tokens: &[NmResourceToken], access_mask: u32) {
+        if self.active_pass_id == 0 || (access_mask & USE_RESOURCE_LEASE_ONLY) != 0 {
+            for &token in tokens {
+                self.use_resource(token, access_mask);
+            }
+            return;
+        }
+        self.explicit_leases.reserve(tokens.len(), 0);
+        for &token in tokens {
+            self.explicit_leases.add(token, access_mask & 0xFFFF);
+        }
+        self.pass_use_resources
+            .entry(self.active_pass_id)
+            .or_default()
+            .extend(tokens.iter().map(|&token| (token, access_mask)));
     }
 
     /// Enter or exit a `MTLDispatchTypeConcurrent` compute command encoder scope.
@@ -9641,6 +9692,7 @@ pub struct PrepareScratch {
     /// R15-1: Verified `StorageModeManaged`-only NoCopy root BO token IDs for this commit.
     /// Populated under device lock by the FFI caller right before `prepare_inprocess_in_place_with_scratch`.
     pub managed_root_ids: crate::FxHashSet<u64>,
+    arena_use: ArenaUse,
 }
 
 impl PrepareScratch {
@@ -9668,25 +9720,26 @@ impl PrepareScratch {
         self.pass_depth_read_only.resize(need_passes, false);
         self.pass_stencil_read_only.clear();
         self.pass_stencil_read_only.resize(need_passes, false);
-        clear_and_cap(&mut self.scan_targets);
-        clear_and_cap(&mut self.pending_concurrent_compute);
-        clear_and_cap(&mut self.hoist_att_domains);
+        self.arena_use.clear(&mut self.scan_targets);
+        self.arena_use.clear(&mut self.pending_concurrent_compute);
+        self.arena_use.clear(&mut self.hoist_att_domains);
         if !self.hoist_seen.is_empty() {
             self.hoist_seen.clear();
         }
-        clear_and_cap(&mut self.hoist_targets);
+        self.arena_use.clear(&mut self.hoist_targets);
         if !self.pass_read_synced.is_empty() {
             self.pass_read_synced.clear();
         }
-        clear_and_cap(&mut self.ext2_relocs);
-        clear_and_cap(&mut self.vb_relocs);
-        clear_and_cap(&mut self.ref_indices);
-        clear_and_cap(&mut self.bound_indices);
-        clear_and_cap(&mut self.att_relocs);
-        clear_and_cap(&mut self.gmem_checks);
-        clear_and_cap(&mut self.resolve_descs);
-        clear_and_cap(&mut self.resolve_atts);
-        clear_and_cap(&mut self.serialized_pipelines);
+        self.arena_use.clear(&mut self.ext2_relocs);
+        self.arena_use.clear(&mut self.vb_relocs);
+        self.arena_use.clear(&mut self.ref_indices);
+        self.arena_use.clear(&mut self.bound_indices);
+        self.arena_use.clear(&mut self.att_relocs);
+        self.arena_use.clear(&mut self.gmem_checks);
+        self.arena_use.clear(&mut self.resolve_descs);
+        self.arena_use.clear(&mut self.resolve_atts);
+        self.arena_use.clear(&mut self.serialized_pipelines);
+        self.arena_use.finish();
     }
 }
 
@@ -9737,6 +9790,14 @@ impl PreparedVecs {
         self.relocs.clear();
         self.fences.clear();
         self.payload.clear();
+    }
+
+    /// Whether the command buffer that just used these filled a good part of an oversized one.
+    pub fn oversize_was_needed(&self) -> bool {
+        self.resources.len().saturating_mul(4) >= self.resources.capacity().max(8192)
+            || self.commands.len().saturating_mul(4) >= self.commands.capacity().max(32768)
+            || self.relocs.len().saturating_mul(4) >= self.relocs.capacity().max(65536)
+            || self.payload.len().saturating_mul(4) >= self.payload.capacity().max(4 * 1024 * 1024)
     }
 
     pub fn fits_pool_budget(&self) -> bool {

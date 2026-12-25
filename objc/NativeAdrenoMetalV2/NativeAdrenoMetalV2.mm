@@ -12560,6 +12560,33 @@ struct NMV2ThreadPtrScope {
 
 @class NMV2CommandBuffer;
 
+// ---- Resource sets ------------------------------------------------------------------------------
+// WebKit declares every buffer of a WebGPU render bundle with one useResources: per frame, thousands
+// of them and always the same. A queue recognizes such a list the second time and keeps the plain
+// buffers in it as a set: one retain and one call per frame instead of one for each buffer.
+static std::atomic<uint64_t> sNMV2BufferSwapEpoch{1ULL}; // counts buffers that lost or got new memory (purging)
+@interface NMV2ResourceSet : NSObject {
+@public
+    std::vector<const void *> _list;     // what useResources: was given
+    std::vector<NmResourceToken> _tokens; // of the plain buffers in it
+    NSArray *_objects;                   // those buffers; keeps their addresses from being used again
+    std::vector<uint32_t> _others;       // positions in the list of everything else
+    uint64_t _swapEpoch;
+}
+@end
+@implementation NMV2ResourceSet
+@end
+struct NMV2ResourceListEntry {
+    const void *list;
+    uint32_t count;
+    uint32_t stageFlags;
+    uint64_t hash;
+    uint64_t lastUseNs;
+    __strong NMV2ResourceSet *set;
+};
+static constexpr NSUInteger kNMV2MinResourceSet = 64u;
+static constexpr size_t kNMV2MaxResourceLists = 16u;
+
 @interface NMV2CommandQueue : NMV2Object <MTLCommandQueue> {
 @public
     NMV2Lock _lock;
@@ -12615,7 +12642,11 @@ struct NMV2ThreadPtrScope {
     std::condition_variable _handlerOrderCv;
     std::vector<uint64_t> _handlersPending;
     uint64_t _issuedHandlerSeq;
+    NMV2Lock _resourceListLock;
+    std::vector<NMV2ResourceListEntry> _resourceLists;
+    BOOL _resourceListTimerArmed;
 }
+- (NMV2ResourceSet *)_resourceSetForList:(const void *const *)list count:(uint32_t)count stageFlags:(uint32_t)stageFlags;
 - (uint64_t)_noteCommitWithHandlers:(BOOL)hasHandlers;
 - (void)_handlersDoneForSeq:(uint64_t)seq;
 - (BOOL)_hasHandlersBefore:(uint64_t)seq;
@@ -14678,6 +14709,7 @@ static inline MTLPurgeableState nm_v2_effective_purge_state(MTLPurgeableState s,
         _purgedAllocBytes = _res.size_bytes ? _res.size_bytes : (uint64_t)_length;
         toDestroy = _res;
         _res = NmV2ResourceInfo{};
+        sNMV2BufferSwapEpoch.fetch_add(1ULL, std::memory_order_acq_rel);
         _ownedPoolEpoch = 0ULL;
         _backingPurged = YES;
         _purgeableState = MTLPurgeableStateEmpty;
@@ -14714,6 +14746,7 @@ static inline MTLPurgeableState nm_v2_effective_purge_state(MTLPurgeableState s,
                 _purgedAllocBytes = _res.size_bytes ? _res.size_bytes : (uint64_t)_length;
                 toDestroy = _res;
                 _res = NmV2ResourceInfo{};
+                sNMV2BufferSwapEpoch.fetch_add(1ULL, std::memory_order_acq_rel);
                 _ownedPoolEpoch = 0ULL;
             }
             _backingPurged = YES;
@@ -14789,6 +14822,7 @@ static inline MTLPurgeableState nm_v2_effective_purge_state(MTLPurgeableState s,
                     NMV2_LOCK_RAW(_purgeLock) {
                         if (_backingPurged) {
                             _res = info;
+                            sNMV2BufferSwapEpoch.fetch_add(1ULL, std::memory_order_acq_rel);
                             _backingPurged = NO;
                             _purgeableState = MTLPurgeableStateNonVolatile;
                             _purgeGen.fetch_add(1u, std::memory_order_acq_rel);
@@ -24559,6 +24593,105 @@ static id nm_v2_iosurface_listener_for(MTLSharedEventListener *listener, dispatc
 @end
 
 @implementation NMV2CommandQueue
+// The set for a list of resources a render pass reads, or nil: seen for the first time, or changed.
+- (NMV2ResourceSet *)_resourceSetForList:(const void *const *)list count:(uint32_t)count stageFlags:(uint32_t)stageFlags {
+    const auto hashOf = [&]() {
+        uint64_t h = 0xcbf29ce484222325ULL;
+        for (uint32_t i = 0; i < count; ++i) h = (h ^ (uint64_t)(uintptr_t)list[i]) * 0x100000001b3ULL;
+        return h;
+    };
+    const uint64_t epoch = sNMV2BufferSwapEpoch.load(std::memory_order_acquire);
+    const uint64_t now = nm_v2_uptime_ns();
+    NMV2ResourceSet *stale = nil; // released outside the lock: it may be the last to hold its buffers
+    NMV2ResourceSet *found = nil;
+    NMV2_LOCK_RAW(_resourceListLock) {
+        NMV2ResourceListEntry *entry = nullptr;
+        for (NMV2ResourceListEntry &e : _resourceLists) {
+            if (e.list == list && e.count == count && e.stageFlags == stageFlags) { entry = &e; break; }
+        }
+        if (!entry) {
+            NMV2ResourceListEntry fresh{list, count, stageFlags, hashOf(), now, nil};
+            if (_resourceLists.size() < kNMV2MaxResourceLists) {
+                _resourceLists.push_back(fresh);
+            } else {
+                size_t oldest = 0;
+                for (size_t i = 1; i < _resourceLists.size(); ++i) {
+                    if (_resourceLists[i].lastUseNs < _resourceLists[oldest].lastUseNs) oldest = i;
+                }
+                stale = _resourceLists[oldest].set;
+                _resourceLists[oldest] = fresh;
+            }
+            return nil;
+        }
+        entry->lastUseNs = now;
+        if (entry->set) {
+            if (entry->set->_swapEpoch == epoch &&
+                memcmp(entry->set->_list.data(), list, count * sizeof(void *)) == 0) {
+                found = entry->set;
+            } else {
+                stale = entry->set;
+                entry->set = nil;
+                entry->hash = hashOf();
+            }
+        } else {
+            const uint64_t h = hashOf();
+            if (h != entry->hash) {
+                entry->hash = h;
+            } else {
+                NMV2ResourceSet *set = [[NMV2ResourceSet alloc] init];
+                NSMutableArray *objects = [NSMutableArray arrayWithCapacity:count];
+                set->_swapEpoch = epoch;
+                set->_list.assign(list, list + count);
+                set->_tokens.reserve(count);
+                for (uint32_t i = 0; i < count; ++i) {
+                    __unsafe_unretained id obj = (__bridge id)list[i];
+                    __unsafe_unretained NMV2Buffer *b = nm_v2_as_buffer(obj);
+                    if (b && b->_res.token_id != 0 && b->_physRange.byteExtent == 0ULL && !b->_iosurface) {
+                        set->_tokens.push_back(NmResourceToken{b->_res.token_id, b->_res.token_generation,
+                                                               b->_res.token_kind, b->_res.token_flags});
+                        [objects addObject:b];
+                    } else {
+                        set->_others.push_back(i);
+                    }
+                }
+                set->_objects = objects;
+                entry->set = set;
+                found = set;
+                if (!_resourceListTimerArmed) {
+                    _resourceListTimerArmed = YES;
+                    [self _armResourceListTimer];
+                }
+            }
+        }
+    }
+    (void)stale;
+    return found;
+}
+// Lets go of the sets nobody used for a second: they hold buffers their owner may have released.
+- (void)_armResourceListTimer {
+    __weak NMV2CommandQueue *weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)NSEC_PER_SEC), dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        NMV2CommandQueue *queue = weakSelf;
+        if (!queue) return;
+        NSMutableArray *unused = [NSMutableArray array]; // released after the lock
+        const uint64_t now = nm_v2_uptime_ns();
+        BOOL again = NO;
+        NMV2_LOCK_RAW(queue->_resourceListLock) {
+            for (size_t i = 0; i < queue->_resourceLists.size();) {
+                NMV2ResourceListEntry &e = queue->_resourceLists[i];
+                if (now - e.lastUseNs < 1000000000ULL) {
+                    again = again || e.set != nil;
+                    ++i;
+                    continue;
+                }
+                if (e.set) [unused addObject:e.set];
+                queue->_resourceLists.erase(queue->_resourceLists.begin() + (ptrdiff_t)i);
+            }
+            queue->_resourceListTimerArmed = again;
+        }
+        if (again) [queue _armResourceListTimer];
+    });
+}
 + (const char *)nmV2ReferenceIOGPUClassName { return "IOGPUMetalCommandQueue"; }
 - (instancetype)init {
     self = [super init];
@@ -39126,6 +39259,28 @@ regularIndexed:
                count:(NSUInteger)count
                usage:(MTLResourceUsage)usage
               stages:(MTLRenderStages)stages {
+    if (count >= kNMV2MinResourceSet && count <= UINT32_MAX && resources && (usage & MTLResourceUsageWrite) == 0 &&
+        !_ended && _slots && _cmdBuf && _cmdBuf->_batch && _cmdBuf->_queue) {
+        if (_pendingIndexedDrawCount > 0u && ![self _flushPendingIndexedDraws]) return;
+        const uint32_t stageFlags = ((stages == 0 || (stages & ~(MTLRenderStages)MTLRenderStageFragment) != 0) ? 0x100u : 0u) |
+                                    ((stages == 0 || (stages & MTLRenderStageFragment) != 0) ? 0x200u : 0u);
+        NMV2ResourceSet *set = [_cmdBuf->_queue _resourceSetForList:(const void *const *)(const void *)resources
+                                                             count:(uint32_t)count
+                                                        stageFlags:stageFlags];
+        if (set) {
+            const int32_t rc = nm_v2_batch_use_resources(_cmdBuf->_batch, set->_tokens.data(),
+                                                         (uint32_t)set->_tokens.size(), stageFlags);
+            if (rc != NM_V2_OK) {
+                NMV2_LOCK(_cmdBuf) {
+                    if (!_cmdBuf->_error) _cmdBuf->_error = nm_make_error(rc, @"render useResources failed");
+                }
+                return;
+            }
+            nm_v2_cb_retain_fast(_cmdBuf, set);
+            for (const uint32_t i : set->_others) [self useResource:resources[i] usage:usage stages:stages];
+            return;
+        }
+    }
     for (NSUInteger i = 0; i < count; ++i) {
         [self useResource:(resources ? resources[i] : nil) usage:usage stages:stages];
     }

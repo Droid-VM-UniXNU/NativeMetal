@@ -640,6 +640,10 @@ int32_t nm_v2_compute_tiled63_mip_layout(uint32_t width0, uint32_t height0, uint
                                          NmV2LinearMipLayout *out_layout);
 int32_t nm_v2_batch_use_resource(NmV2CommandBatch *batch, uint64_t res_id, uint32_t res_gen,
                                  uint16_t res_kind, uint16_t res_flags, uint32_t is_write);
+// nm_v2_batch_use_resource for a list of resources a render pass only reads.
+struct NmResourceToken;
+int32_t nm_v2_batch_use_resources(NmV2CommandBatch *batch, const struct NmResourceToken *tokens, uint32_t count,
+                                  uint32_t flags);
 int32_t nm_v2_batch_set_compute_concurrent(NmV2CommandBatch *batch, uint32_t concurrent);
 int32_t nm_v2_batch_dispatch_compute_indirect(NmV2CommandBatch *batch,
                                               uint64_t ind_id, uint32_t ind_gen,

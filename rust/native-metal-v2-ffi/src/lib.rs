@@ -675,6 +675,10 @@ struct BatchPools {
     prepared_vecs_pool: Vec<metal_plan::PreparedVecs>,
     prepare_scratch_pool: Vec<Box<metal_plan::PrepareScratch>>,
     lease_set_pool: Vec<metal_plan::ResourceLeaseSet>,
+    /// The buffers of the last command buffer too big for the pools above, for the next big one.
+    /// Given back after `MAX_LARGE_IDLE` ordinary command buffers without a big one.
+    large_prepared_vecs: Option<(metal_plan::PreparedVecs, u32)>,
+    large_wire_buf: Option<(Vec<u8>, u32)>,
     batch_write_filter: Option<Arc<AtomicBloom128K>>,
     imported_token_filter: Option<Arc<AtomicBloom128K>>,
 }
@@ -683,6 +687,9 @@ struct BatchPools {
 const MAX_POOLED_PLANS: usize = 16;
 const MAX_POOLED_WIRE_BUFS: usize = 4;
 const MAX_POOLED_WIRE_BUF_CAP: usize = 8 * 1024 * 1024;
+const MAX_LARGE_IDLE: u32 = 64;
+/// Ops from which on a command buffer takes the large buffers.
+const LARGE_BATCH_OPS: usize = 4096;
 /// High-water bound for non-blocking `pending_destroys` queue before a synchronous drain.
 const PENDING_DESTROYS_HIGH_WATER: usize = 256;
 const XNU_BATCH_FLAGS: u32 = native_metal_schema::batch_flags::RELEASE_NO_SAMPLING
@@ -729,11 +736,29 @@ impl BatchPools {
         }
     }
 
-    fn checkout_wire_buf(&mut self) -> Vec<u8> {
+    fn checkout_wire_buf(&mut self, op_count: usize) -> Vec<u8> {
+        if op_count >= LARGE_BATCH_OPS {
+            if let Some((buf, _)) = self.large_wire_buf.take() {
+                return buf;
+            }
+        }
         self.wire_buf_pool.pop().unwrap_or_default()
     }
 
     fn checkin_wire_buf(&mut self, mut buf: Vec<u8>) {
+        if buf.capacity() > MAX_POOLED_WIRE_BUF_CAP {
+            if buf.len() >= buf.capacity() / 4 {
+                buf.clear();
+                self.large_wire_buf = Some((buf, 0));
+            }
+            return;
+        }
+        if let Some((_, idle)) = self.large_wire_buf.as_mut() {
+            *idle += 1;
+            if *idle > MAX_LARGE_IDLE {
+                self.large_wire_buf = None;
+            }
+        }
         if self.wire_buf_pool.len() < MAX_POOLED_WIRE_BUFS
             && buf.capacity() > 0
             && buf.capacity() <= MAX_POOLED_WIRE_BUF_CAP
@@ -743,15 +768,40 @@ impl BatchPools {
         }
     }
 
-    fn checkout_prepared_vecs(&mut self) -> metal_plan::PreparedVecs {
+    fn checkout_prepared_vecs(&mut self, op_count: usize) -> metal_plan::PreparedVecs {
+        if op_count >= LARGE_BATCH_OPS {
+            if let Some((vecs, _)) = self.large_prepared_vecs.take() {
+                return vecs;
+            }
+        }
         self.prepared_vecs_pool.pop().unwrap_or_default()
     }
 
-    fn checkin_prepared_vecs(&mut self, mut vecs: metal_plan::PreparedVecs) {
-        if self.prepared_vecs_pool.len() < MAX_POOLED_WIRE_BUFS && vecs.fits_pool_budget() {
+    /// Returns what the pools do not keep, for the caller to drop outside their lock.
+    fn checkin_prepared_vecs(
+        &mut self,
+        mut vecs: metal_plan::PreparedVecs,
+    ) -> Option<metal_plan::PreparedVecs> {
+        if !vecs.fits_pool_budget() {
+            if !vecs.oversize_was_needed() {
+                return Some(vecs);
+            }
+            vecs.clear_for_pool();
+            return self.large_prepared_vecs.replace((vecs, 0)).map(|(old, _)| old);
+        }
+        let mut drop_later = None;
+        if let Some((_, idle)) = self.large_prepared_vecs.as_mut() {
+            *idle += 1;
+            if *idle > MAX_LARGE_IDLE {
+                drop_later = self.large_prepared_vecs.take().map(|(old, _)| old);
+            }
+        }
+        if self.prepared_vecs_pool.len() < MAX_POOLED_WIRE_BUFS {
             vecs.clear_for_pool();
             self.prepared_vecs_pool.push(vecs);
+            return drop_later;
         }
+        drop_later.or(Some(vecs))
     }
 
     fn checkout_prepare_scratch(&mut self) -> Box<metal_plan::PrepareScratch> {
@@ -791,7 +841,7 @@ impl DeviceInner {
 
     fn checkout_prepared_vecs(&mut self) -> metal_plan::PreparedVecs {
         if let Ok(mut p) = self.pools.lock() {
-            p.checkout_prepared_vecs()
+            p.checkout_prepared_vecs(0)
         } else {
             metal_plan::PreparedVecs::default()
         }
@@ -1433,9 +1483,9 @@ impl NmV2Device {
         drop(overflow);
     }
 
-    fn checkout_wire_buf(&self) -> Vec<u8> {
+    fn checkout_wire_buf(&self, op_count: usize) -> Vec<u8> {
         if let Ok(mut p) = self.pools.lock() {
-            p.checkout_wire_buf()
+            p.checkout_wire_buf(op_count)
         } else {
             Vec::new()
         }
@@ -1447,26 +1497,17 @@ impl NmV2Device {
         }
     }
 
-    fn checkout_prepared_vecs(&self) -> metal_plan::PreparedVecs {
+    fn checkout_prepared_vecs(&self, op_count: usize) -> metal_plan::PreparedVecs {
         if let Ok(mut p) = self.pools.lock() {
-            p.checkout_prepared_vecs()
+            p.checkout_prepared_vecs(op_count)
         } else {
             metal_plan::PreparedVecs::default()
         }
     }
 
-    fn checkin_prepared_vecs(&self, mut vecs: metal_plan::PreparedVecs) {
-        if !vecs.fits_pool_budget() {
-            return;
-        }
-        vecs.clear_for_pool();
+    fn checkin_prepared_vecs(&self, vecs: metal_plan::PreparedVecs) {
         let overflow = if let Ok(mut p) = self.pools.lock() {
-            if p.prepared_vecs_pool.len() < MAX_POOLED_WIRE_BUFS {
-                p.prepared_vecs_pool.push(vecs);
-                None
-            } else {
-                Some(vecs)
-            }
+            p.checkin_prepared_vecs(vecs)
         } else {
             Some(vecs)
         };
@@ -2380,6 +2421,8 @@ pub extern "C" fn nm_v2_device_purge_pools(dev: *mut NmV2Device) -> i32 {
             p.prepared_vecs_pool = Vec::new();
             p.prepare_scratch_pool = Vec::new();
             p.lease_set_pool = Vec::new();
+            p.large_prepared_vecs = None;
+            p.large_wire_buf = None;
         }
         NM_V2_OK
     })
@@ -8161,6 +8204,45 @@ pub extern "C" fn nm_v2_batch_use_resource(
     })
 }
 
+/// `nm_v2_batch_use_resource` for `count` read-only resources of a render pass. `flags` as there.
+#[unsafe(no_mangle)]
+pub extern "C" fn nm_v2_batch_use_resources(
+    batch: *mut NmV2CommandBatch,
+    tokens: *const NmResourceToken,
+    count: u32,
+    flags: u32,
+) -> i32 {
+    guard_ffi(|| {
+        if batch.is_null() || (tokens.is_null() && count != 0) || (flags & 1) != 0 {
+            return NM_V2_ERR_INVALID_ARG;
+        }
+        let b = unsafe { &*batch };
+        let Ok(mut p) = b.plan.lock() else {
+            return NM_V2_ERR_FAULT;
+        };
+        let tokens = if count == 0 {
+            &[]
+        } else {
+            unsafe { core::slice::from_raw_parts(tokens, count as usize) }
+        };
+        if tokens.iter().any(|t| t.id == 0) {
+            return NM_V2_ERR_INVALID_ARG;
+        }
+        let mut mask = ACCESS_READ;
+        if (flags & 0x100) != 0 {
+            mask |= metal_plan::USE_RESOURCE_STAGE_VERTEX;
+        }
+        if (flags & 0x200) != 0 {
+            mask |= metal_plan::USE_RESOURCE_STAGE_FRAGMENT;
+        }
+        if (flags & 0x400) != 0 {
+            mask |= metal_plan::USE_RESOURCE_STAGE_COMPUTE;
+        }
+        p.use_resources(tokens, mask);
+        NM_V2_OK
+    })
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn nm_v2_batch_set_compute_concurrent(
     batch: *mut NmV2CommandBatch,
@@ -10762,7 +10844,8 @@ fn batch_commit_impl(
         // (deferring wire `Vec<u8>` serialization copies to unlocked Phase 2!), return the warm
         // plan to the pool, drain freed-BO LRZ invalidations, and lazily allocate the LRZ & VSC BOs.
         let oq_scratch = taken_plan.oq_scratch();
-        let mut prepared_vecs_opt = Some(d.checkout_prepared_vecs());
+        let op_count = taken_plan.op_count();
+        let mut prepared_vecs_opt = Some(d.checkout_prepared_vecs(op_count));
         let mut plan_to_checkin: Option<CommandPlan> = None;
         // Probe profiler env/trigger files strictly OUTSIDE `d.inner.lock()` so VFS `stat()`
         // syscalls and `Instant::now()` never stall the Phase 1 critical section when profiling is off.
@@ -11619,7 +11702,7 @@ fn batch_commit_impl(
                     p
                 }
                 Err(metal_plan::PlanError::NeedsLiveRegistry) => {
-                    let fb_vecs = d.checkout_prepared_vecs();
+                    let fb_vecs = d.checkout_prepared_vecs(op_count);
                     let Ok(mut g) = d.inner.lock() else {
                         d.checkin_prepared_vecs(fb_vecs);
                         d.checkin_plan(taken_plan);
@@ -11698,7 +11781,7 @@ fn batch_commit_impl(
         if let Some(p) = plan_to_checkin.take() {
             d.checkin_plan(p);
         }
-        let wire_buf = d.checkout_wire_buf();
+        let wire_buf = d.checkout_wire_buf(op_count);
         #[cfg(any(not(any(target_os = "macos", target_os = "ios")), test, feature = "host-mock"))]
         let _ = (
             lrz_scratch_va,

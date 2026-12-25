@@ -16418,12 +16418,31 @@ static void nm_v2_decode_pvrtc1_rgba8(const uint8_t *src, uint32_t width, uint32
            destinationOrigin:region.origin
                      options:MTLBlitOptionNone];
         [blit endEncoding];
+        // The caller may commit work that reads the texture as soon as this returns. The device has one ring and runs submissions in
+        // their order, each behind its own cache invalidation, so an upload that is submitted is ahead of all of that work, whatever
+        // its queue; -getBytes: goes through the same upload queue. Waiting for the GPU here instead cost GFXBench Manhattan, which
+        // updates a texture every frame, 29 of its 43 ms a frame on the Adreno 750. Another process has a ring of its own, so a
+        // texture on an IOSurface waits as before, and so does an upload while much staging memory is still in use.
+        static std::atomic<uint64_t> sUploadBytesInFlight{0};
+        constexpr uint64_t kUploadBytesInFlightMax = 64ULL * 1024ULL * 1024ULL;
+        BOOL otherProcess = NO;
+        for (NMV2Texture *t = self; t; t = t->_parentTexture)
+            otherProcess |= t->_iosurface != nullptr || t->_iosurfaceRoot != nil || t->_iosurfaceShadowRoot != nil;
+        const BOOL wait = sUploadBytesInFlight.fetch_add(stageBytes, std::memory_order_relaxed) + stageBytes > kUploadBytesInFlightMax ||
+                          otherProcess;
+        [cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
+            sUploadBytesInFlight.fetch_sub(stageBytes, std::memory_order_relaxed);
+            if (done.status != MTLCommandBufferStatusCompleted || done.error != nil) {
+                nm_v2_oslog_err("replaceRegion tiled upload failed status=%lu err=%s",
+                                (unsigned long)done.status,
+                                done.error ? (done.error.localizedDescription.UTF8String ?: "unknown") : "nil");
+            }
+        }];
         [cb commit];
-        [cb waitUntilCompleted];
-        if (cb.status != MTLCommandBufferStatusCompleted || cb.error != nil) {
-            nm_v2_oslog_err("replaceRegion tiled upload failed status=%lu err=%s",
-                            (unsigned long)cb.status,
-                            cb.error ? (cb.error.localizedDescription.UTF8String ?: "unknown") : "nil");
+        if (wait) {
+            [cb waitUntilCompleted];
+        } else {
+            [cb waitUntilScheduled];
         }
         return;
     }

@@ -18,6 +18,9 @@
 #import <QuartzCore/CAMetalLayer.h>
 #include <CommonCrypto/CommonDigest.h>
 #include <dlfcn.h>
+#if __has_feature(ptrauth_calls)
+#include <ptrauth.h>
+#endif
 #include <mach/mach.h>
 #if __has_include(<IOKit/IOKitLib.h>)
 #include <IOKit/IOKitLib.h>
@@ -39790,6 +39793,31 @@ static inline Class nm_v2_device_superclass(void) {
     return devCls ? class_getSuperclass(devCls) : Nil;
 }
 
+#if !TARGET_OS_OSX
+// The framework that asks for a GPU family, looked up once per call site: dladdr searches the image's symbol table, and QuartzCore asks
+// for every surface it makes or checks.
+enum class NMV2FamilyCaller : uint8_t { Other, RenderBox, WebGPU, ANGLE };
+static NMV2FamilyCaller nm_v2_family_caller(void *address) {
+#if __has_feature(ptrauth_calls)
+    address = ptrauth_strip(address, ptrauth_key_return_address);
+#endif
+    static std::mutex lock;
+    static std::unordered_map<void *, NMV2FamilyCaller> known;
+    std::lock_guard<std::mutex> hold(lock);
+    const auto found = known.find(address);
+    if (found != known.end()) return found->second;
+    NMV2FamilyCaller kind = NMV2FamilyCaller::Other;
+    Dl_info image{};
+    if (dladdr(address, &image) && image.dli_fname) {
+        if (strstr(image.dli_fname, "/RenderBox.framework/")) kind = NMV2FamilyCaller::RenderBox;
+        else if (strstr(image.dli_fname, "/WebGPU.framework/")) kind = NMV2FamilyCaller::WebGPU;
+        else if (strstr(image.dli_fname, "/libANGLE-shared.dylib")) kind = NMV2FamilyCaller::ANGLE;
+    }
+    known.emplace(address, kind);
+    return kind;
+}
+#endif
+
 @implementation NMV2DeviceMethods
 
 - (BOOL)respondsToSelector:(SEL)selector {
@@ -40385,15 +40413,7 @@ static inline Class nm_v2_device_superclass(void) {
             return YES;
         case MTLGPUFamilyApple3:
             {
-                void *bt[2] = {nullptr, nullptr};
-                if (backtrace(bt, 2) >= 2 && bt[1]) {
-                    Dl_info caller{};
-                    if (dladdr(bt[1], &caller) && caller.dli_fname &&
-                        strstr(caller.dli_fname, "/RenderBox.framework/")) {
-                        return NO;
-                    }
-                }
-                return YES;
+                return nm_v2_family_caller(__builtin_return_address(0)) != NMV2FamilyCaller::RenderBox;
             }
 #else
         case MTLGPUFamilyApple3: {
@@ -40414,6 +40434,13 @@ static inline Class nm_v2_device_superclass(void) {
         }
 #endif
         case MTLGPUFamilyApple4: {
+#if !TARGET_OS_OSX
+            // WebKit makes a WebGPU adapter only for a device of Apple4 or later (its limit tables start there), and ANGLE offers
+            // OpenGL ES 3.0, so WebGL 2, only from Apple4 on (it binds 12 vertex uniform blocks through an argument buffer, which
+            // tier 2 has room for). Neither uses what this device lacks of Apple4: tile shaders, imageblocks, raster order groups.
+            const NMV2FamilyCaller caller = nm_v2_family_caller(__builtin_return_address(0));
+            if (caller == NMV2FamilyCaller::WebGPU || caller == NMV2FamilyCaller::ANGLE) return YES;
+#endif
             // In WindowServer, QuartzCore checks `supportsFamily:Apple4` (MetalContext+3821 bit 3)
             // at 4 sites: `create_variable_blur_mip_surface`, `capture_backdrop`,
             // `create_blur_surface_internal`, and `add_path_buffer_texture`. With Apple4=NO it falls

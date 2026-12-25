@@ -158,6 +158,9 @@ static inline kern_return_t nm_v2_mach_vm_region_recurse(vm_map_read_t target_ta
 
 #include "NativeMetalV2FFI.h"
 #include "NativeMetalXR10.h"
+#if !TARGET_OS_OSX
+#include "NativeMetalXR10Kernels.h"
+#endif
 #include "NativeMetalRenderServer.h"
 #include "native_metal/command_batch.h"
 #include "native_metal/resource_contract.h"
@@ -3781,6 +3784,8 @@ struct NMV2CmdPhysAccess {
     BOOL isWrite;
     BOOL syncDirectWrite = NO;           // wait GPU fence + cache acquire before IPC return (capture)
     id gpuRotTex = nil;
+    id xr10Tex = nil;                    // FP16 companion of an XR10 surface: nothing else is set
+    BOOL overwrites = NO;                // of xr10Tex: the pass keeps nothing of what was there
 };
 
 @interface NMV2ShadowSyncEntry : NSObject {
@@ -3859,6 +3864,7 @@ struct NMV2AirInFlightCompile {
     NSMutableDictionary<NSString *, id> *_stitchedLibCache;
     NMV2TransientBO *_wavePvtMemBOs[8];
     NMV2TransientBO *_fiberPvtMemBOs[8];
+    id<MTLComputePipelineState> _xr10Pipelines[2];     // decode, encode
     NMV2TransientBO *_tessBO;                          // the factors and parameters of the patches in flight
     NSMutableDictionary<NSNumber *, id> *_tessStages;  // NMV2TessStages
     NSMutableArray *_timedOutRetained;
@@ -10022,6 +10028,7 @@ nmv2_ios_root_unlocked:
     }
     _tessBO = nil;
     _tessStages = nil;
+    _xr10Pipelines[0] = _xr10Pipelines[1] = nil;
     [self _purgeTransientBoPool];
     _transientBoPool = nil;
 
@@ -10542,7 +10549,7 @@ static inline NMV2DeviceState *nm_v2_state(id device) {
 #include "NativeMetalXR10Board.h"
 #endif
 #ifndef NM_V2_ADVERTISE_EXTENDED_XR10
-#define NM_V2_ADVERTISE_EXTENDED_XR10 TARGET_OS_OSX
+#define NM_V2_ADVERTISE_EXTENDED_XR10 1
 #endif
 #ifndef NM_V2_XR10_PANEL_LAYOUT
 #define NM_V2_XR10_PANEL_LAYOUT nullptr
@@ -11011,6 +11018,8 @@ static void nm_v2_register_spi_protocols(void);
     pid_t _responsiblePid;
     BOOL _isPvrtcEmulated;
     BOOL _xr10FP16; // Set only by the private allocator or a verified scanout import.
+    NMV2Texture *_xr10Codes; // The IOSurface this is the FP16 companion of, as integers.
+    NMV2Texture *_xr10Alpha; // Its alpha plane.
     MTLPixelFormat _pvrtcRequestedFormat;
     BOOL _wsUbwcCandidate;
     BOOL _nonNativeScanout;
@@ -12986,6 +12995,15 @@ static std::unordered_map<std::string, NMV2ProfAgg> &nm_v2_prof_map(void) {
     std::vector<MTLCommandBufferHandler> _completedHandlers;
     NSMutableArray<NMV2PendingPresent *> *_presentedDrawables;
     NSMutableArray<NMV2Texture *> *_pendingGpuRotPresentTextures;
+    // XR10 surfaces of this command buffer: the companions to decode before it, those written since the last encoding and
+    // all it has used, and the surfaces it presents.
+    NSMutableArray<NMV2Texture *> *_xr10Loads;
+    NSMutableArray<NMV2Texture *> *_xr10Stores;
+    NSMutableArray<NMV2Texture *> *_xr10Used;
+    NSMutableArray<NMV2Texture *> *_xr10Presents;
+    NSMutableArray *_xr10Waits; // event, value, event, value ...: the decoding waits for them too
+    BOOL _xr10Signals;          // an event has been signalled
+    BOOL _xr10Internal;         // converts: its own use of the companions is not recorded
     NSMutableArray<NMV2PendingEventOp *> *_pendingEventWaits;
     NSMutableArray<NMV2PendingEventOp *> *_pendingEventSignals;
     NSMutableArray<NMV2CmdSegment *> *_segments;
@@ -13127,6 +13145,9 @@ static std::unordered_map<std::string, NMV2ProfAgg> &nm_v2_prof_map(void) {
 - (void)configWithCommandBufferDescriptor:(MTLCommandBufferDescriptor *)descriptor;
 - (BOOL)_sealCurrentBatchSegment;
 - (void)_emitPendingGpuRotPresents;
+- (void)_useXR10:(NMV2Texture *)companion write:(BOOL)write overwrites:(BOOL)overwrites;
+- (void)_encodeXR10:(NSMutableArray<NMV2Texture *> *)list decode:(BOOL)decode;
+- (NMV2CommandBuffer *)_finishXR10;
 - (BOOL)_recordCommandAccesses:(const std::vector<NMV2CmdPhysAccess> &)accesses
                     allowSplit:(BOOL)allowSplit
                    outDidSplit:(BOOL *)outDidSplit;
@@ -13855,10 +13876,27 @@ static inline NMV2Texture *nm_v2_texture_gpu_rot_root(__unsafe_unretained NMV2Te
     return nil;
 }
 
+static std::atomic<bool> nm_v2_xr10_seen{false};  // this process has used an XR10 surface
+// The companion of an XR10 surface behind a texture or a view.
+static inline NMV2Texture *nm_v2_xr10_companion(__unsafe_unretained NMV2Texture *tex) {
+    __unsafe_unretained NMV2Texture *cur = tex;
+    for (uint32_t d = 0; cur && cur->_xr10FP16 && d < 16u; ++d) {
+        if (cur->_xr10Codes) return cur;
+        cur = cur->_parentTexture;
+    }
+    return nil;
+}
+
 static inline void nm_v2_append_texture_accesses(std::vector<NMV2CmdPhysAccess> &out,
                                                  __unsafe_unretained NMV2Texture *tex,
                                                  BOOL isWrite) {
     if (!tex) return;
+    if (__builtin_expect(tex->_xr10FP16, 0)) {
+        if (NMV2Texture *companion = nm_v2_xr10_companion(tex)) {
+            out.push_back(NMV2CmdPhysAccess{nil, NMV2PhysRange{}, NmV2ResourceInfo{}, isWrite, NO, nil, companion});
+            return;
+        }
+    }
     // Fast-exit for private owned/heap textures (90%+ of WindowServer texture binds):
     // no buffer shadow, no IOSurface/CPU physRange, no parent texture/buffer, no plane 1, no GPU rot.
     if (__builtin_expect(!tex->_isBufferShadow && !tex->_iosurfaceShadowRoot &&
@@ -15715,8 +15753,8 @@ static void nm_v2_buffer_register_child_view(NMV2Buffer *buf, uint64_t viewTok) 
     if (_parentTexture) return [_parentTexture _effectiveIoSurface];
     return nullptr;
 }
-- (IOSurfaceRef)iosurface { return _iosurface; }
-- (NSUInteger)iosurfacePlane { return _iosurfacePlane; }
+- (IOSurfaceRef)iosurface { return _xr10Codes ? _xr10Codes->_iosurface : _iosurface; }
+- (NSUInteger)iosurfacePlane { return _xr10Codes ? _xr10Codes->_iosurfacePlane : _iosurfacePlane; }
 - (NSUInteger)bufferOffset { return _bufferOffset; }
 - (NSUInteger)bufferBytesPerRow { return _iosurfaceShadowRoot ? ((_iosurfaceShadowRoot->_rotMode != 0u) ? _bytesPerRow : _iosurfaceShadowRoot->_origBpr) : (_isBufferShadow ? _bufShadowOrigBpr : _bytesPerRow); }
 - (uint64_t)gpuAddress {
@@ -16507,6 +16545,24 @@ static void nm_v2_decode_pvrtc1_rgba8(const uint8_t *src, uint32_t width, uint32
     if (_isImmutableGpuRo || (_desc && _desc.sampleCount > 1)) {
         return;
     }
+#if !TARGET_OS_OSX
+    if (__builtin_expect(_xr10FP16 && nm_v2_xr10::isXR10(_desc.pixelFormat), 0)) {
+        if (_xr10Codes) {
+            [_xr10Codes replaceRegion:region mipmapLevel:level slice:slice withBytes:pixelBytes bytesPerRow:bytesPerRow
+                        bytesPerImage:bytesPerImage];
+        } else if (pixelBytes && region.size.width && region.size.height && _desc.storageMode != MTLStorageModePrivate) {
+            const uint32_t mode = nm_v2_xr10::mode(_desc.pixelFormat);
+            std::vector<__fp16> row(region.size.width * 4);
+            NMV2Texture *half = (NMV2Texture *)[self newTextureViewWithPixelFormat:MTLPixelFormatRGBA16Float];
+            for (NSUInteger y = 0; half && y < region.size.height; y++) {
+                nm_v2_xr10::decode(static_cast<const uint8_t *>(pixelBytes) + y * bytesPerRow, row.data(), region.size.width, mode);
+                [half replaceRegion:MTLRegionMake2D(region.origin.x, region.origin.y + y, region.size.width, 1) mipmapLevel:level
+                              slice:slice withBytes:row.data() bytesPerRow:region.size.width * 8 bytesPerImage:0];
+            }
+        }
+        return;
+    }
+#endif
     if (_isPvrtcEmulated) {
         if (!_res.cpu_ptr || !pixelBytes || region.size.width == 0 || region.size.height == 0 ||
             region.size.depth == 0) {
@@ -16854,6 +16910,24 @@ static void nm_v2_decode_pvrtc1_rgba8(const uint8_t *src, uint32_t width, uint32
     if (_desc && _desc.sampleCount > 1) {
         return;
     }
+#if !TARGET_OS_OSX
+    if (__builtin_expect(_xr10FP16 && nm_v2_xr10::isXR10(_desc.pixelFormat), 0)) {
+        if (_xr10Codes) {
+            [_xr10Codes getBytes:pixelBytes bytesPerRow:bytesPerRow bytesPerImage:bytesPerImage fromRegion:region mipmapLevel:level
+                           slice:slice];
+        } else if (pixelBytes && region.size.width && region.size.height && _desc.storageMode != MTLStorageModePrivate) {
+            const uint32_t mode = nm_v2_xr10::mode(_desc.pixelFormat);
+            std::vector<__fp16> row(region.size.width * 4);
+            NMV2Texture *half = (NMV2Texture *)[self newTextureViewWithPixelFormat:MTLPixelFormatRGBA16Float];
+            for (NSUInteger y = 0; half && y < region.size.height; y++) {
+                [half getBytes:row.data() bytesPerRow:region.size.width * 8 bytesPerImage:0
+                    fromRegion:MTLRegionMake2D(region.origin.x, region.origin.y + y, region.size.width, 1) mipmapLevel:level slice:slice];
+                nm_v2_xr10::encode(row.data(), static_cast<uint8_t *>(pixelBytes) + y * bytesPerRow, region.size.width, mode);
+            }
+        }
+        return;
+    }
+#endif
     if (_layout == NM_LAYOUT_UBWC_4 || _layout == NM_LAYOUT_TILED_6_3) {
         BOOL purged = NO;
         NMV2_LOCK_RAW(_purgeLock) { purged = (_backingPurged || _res.token_id == 0); }
@@ -17122,6 +17196,20 @@ static void nm_v2_decode_pvrtc1_rgba8(const uint8_t *src, uint32_t width, uint32
         nm_v2_diag_logf("newTextureViewWithPixelFormat:%lu -> nil (invalid_parent)", (unsigned long)pixelFormat);
         return nil;
     }
+#if !TARGET_OS_OSX
+    // Another reading of an XR10 surface has a companion of its own; as any other format the surface shows its codes.
+    if (__builtin_expect(_xr10Codes != nil && pixelFormat != _desc.pixelFormat, 0)) {
+        if (!nm_v2_xr10::isXR10(pixelFormat)) {
+            return [_xr10Codes newTextureViewWithPixelFormat:pixelFormat textureType:textureType levels:levelRange slices:sliceRange
+                                                     swizzle:swizzle];
+        }
+        if ((nm_v2_xr10::mode(pixelFormat) ^ nm_v2_xr10::mode(_desc.pixelFormat)) & ~(uint32_t)nm_v2_xr10::kSRGB) return nil;
+        MTLTextureDescriptor *other = [_desc copy];
+        other.pixelFormat = pixelFormat;
+        other.swizzle = swizzle;
+        return [_device newTextureWithDescriptor:other iosurface:_xr10Codes->_iosurface plane:_xr10Codes->_iosurfacePlane];
+    }
+#endif
     NmV2ResourceInfo parentRes{};
     BOOL parentValid = NO;
     NMV2_LOCK_RAW(_purgeLock) {
@@ -17191,7 +17279,8 @@ static void nm_v2_decode_pvrtc1_rgba8(const uint8_t *src, uint32_t width, uint32
          (_layout == NM_LAYOUT_TILED_6_3 || _layout == NM_LAYOUT_UBWC_4));
     const BOOL isPvrtcView = (_isPvrtcEmulated && nm_v2_is_pvrtc_mtl_format(pixelFormat));
     const bool xr10View = _xr10FP16 && parentFmt == NM_FMT_RGBA16_FLOAT &&
-        pixelFormat == _desc.pixelFormat && nm_v2_xr10::usesFP16(pixelFormat);
+        (pixelFormat == _desc.pixelFormat || (!TARGET_OS_OSX && pixelFormat == MTLPixelFormatRGBA16Float)) &&
+        (nm_v2_xr10::usesFP16(pixelFormat) || pixelFormat == MTLPixelFormatRGBA16Float);
     const uint16_t viewFmt = xr10View ? parentFmt : isX32Stencil8View
         ? (uint16_t)NM_FMT_STENCIL8
         : (isD32PlaneView ? (uint16_t)NM_FMT_DEPTH32_FLOAT
@@ -25199,6 +25288,19 @@ static constexpr NSUInteger kNMV2QueueOqScratchMaxIdle = 8u;
 - (void)setResponsibleProcess:(pid_t)pid { _responsiblePid = pid; }
 - (void)_commitBuffer:(NMV2CommandBuffer *)cb preferInline:(BOOL)preferInline {
     if (!cb) return;
+    if (cb->_xr10Used.count) {
+        if (NMV2CommandBuffer *before = [cb _finishXR10]) {
+            // The queue runs command buffers in the order they were enqueued in: this one comes right before.
+            [_queueCond lock];
+            const NSUInteger at = cb->_enqueuedInQueue ? [_enqueuedOrder indexOfObjectIdenticalTo:cb] : NSNotFound;
+            if (at != NSNotFound) {
+                before->_enqueuedInQueue = YES;
+                [_enqueuedOrder insertObject:before atIndex:at];
+            }
+            [_queueCond unlock];
+            [self _commitBuffer:before preferInline:preferInline];
+        }
+    }
     [cb _emitPendingGpuRotPresents];
     [cb _runCommitTimeUboCopies];
     NSArray<NMV2ResidencySet *> *queueSets = nil;
@@ -26062,7 +26164,16 @@ static NMV2VideoLease *nm_v2_create_video_lease(NSArray *objects) NS_RETURNS_RET
             nmTex = (NMV2Texture *)dtex;
         }
     }
-    if (nmTex && _batch && nmTex->_res.token_id != 0) {
+    if (NMV2Texture *companion = nm_v2_xr10_companion(nmTex)) {
+        // What is shown is the surface, once its codes are written at the end of this command buffer.
+        nmTex = companion->_xr10Codes;
+        NMV2_LOCK(self) {
+            if (!_xr10Presents) _xr10Presents = [[NSMutableArray alloc] init];
+            [_xr10Presents addObject:nmTex];
+            [_retainedObjects addObject:nmTex];
+            _hasGpuCommands = YES;
+        }
+    } else if (nmTex && _batch && nmTex->_res.token_id != 0) {
         NMV2Texture *rotRoot = nm_v2_texture_gpu_rot_root(nmTex);
         if (rotRoot) {
             // Hardware GPU A2D rotation for rotated CAMetalLayer IOSurface: defer the
@@ -26172,6 +26283,8 @@ static NMV2VideoLease *nm_v2_create_video_lease(NSArray *objects) NS_RETURNS_RET
 }
 - (void)encodeSignalEvent:(id<MTLEvent>)event value:(uint64_t)value {
     if (![event isKindOfClass:[NMV2Event class]] || !_batch) return;
+    _xr10Signals = YES;
+    if (_xr10Stores.count) [self _encodeXR10:_xr10Stores decode:NO];  // who waits for the event may read the surface
     BOOL hasPendingShadowWrite = NO;
     NMV2_LOCK(self) {
         if (_status >= MTLCommandBufferStatusCommitted) return;
@@ -26296,6 +26409,15 @@ static NMV2VideoLease *nm_v2_create_video_lease(NSArray *objects) NS_RETURNS_RET
                    outDidSplit:(BOOL *)outDidSplit {
     if (outDidSplit) *outDidSplit = NO;
     if (accesses.empty()) return YES;
+
+    if (std::any_of(accesses.begin(), accesses.end(), [](const NMV2CmdPhysAccess &a) { return a.xr10Tex != nil; })) {
+        std::vector<NMV2CmdPhysAccess> others;
+        for (const NMV2CmdPhysAccess &a : accesses) {
+            if (a.xr10Tex) [self _useXR10:(NMV2Texture *)a.xr10Tex write:a.isWrite overwrites:a.overwrites];
+            else others.push_back(a);
+        }
+        return [self _recordCommandAccesses:others allowSplit:allowSplit outDidSplit:outDidSplit];
+    }
 
     BOOL hasGpuRot = NO;
     BOOL hasNonGpuRot = NO;
@@ -27169,6 +27291,16 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
         if (_status >= MTLCommandBufferStatusCommitted) return;
     }
     NMV2Event *ev = (NMV2Event *)event;
+    if (nm_v2_xr10_seen.load(std::memory_order_relaxed)) {
+        NMV2_LOCK(self) {
+            // Only what this command buffer waits for before it does anything: a later wait may be for what follows a signal of its own.
+            if (!_hasGpuCommands && !_xr10Signals && !_xr10Waits) _xr10Waits = [[NSMutableArray alloc] init];
+            if (!_hasGpuCommands && !_xr10Signals) {
+                [_xr10Waits addObject:event];
+                [_xr10Waits addObject:@(value)];
+            }
+        }
+    }
     // Detect same-command-buffer self-dependency (signal >= value already encoded on `self`).
     BOOL signaledInSelf = NO;
     NMV2_LOCK(self) {
@@ -28592,6 +28724,94 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
         }
     }
 }
+- (void)_useXR10:(NMV2Texture *)companion write:(BOOL)write overwrites:(BOOL)overwrites {
+    if (_xr10Internal) return;
+    nm_v2_xr10_seen.store(true, std::memory_order_relaxed);
+    NMV2_LOCK(self) {
+        if (!_xr10Used) {
+            _xr10Used = [[NSMutableArray alloc] init];
+            _xr10Loads = [[NSMutableArray alloc] init];
+            _xr10Stores = [[NSMutableArray alloc] init];
+        }
+        if ([_xr10Used indexOfObjectIdenticalTo:companion] == NSNotFound) {
+            [_xr10Used addObject:companion];
+            [_retainedObjects addObject:companion];
+            if (!overwrites) [_xr10Loads addObject:companion];
+        }
+        if (write && [_xr10Stores indexOfObjectIdenticalTo:companion] == NSNotFound) [_xr10Stores addObject:companion];
+    }
+}
+// Converts between surfaces and their companions in a compute encoder of its own.
+- (void)_encodeXR10:(NSMutableArray<NMV2Texture *> *)list decode:(BOOL)decode {
+#if TARGET_OS_OSX
+    (void)list; (void)decode;
+#else
+    NSArray<NMV2Texture *> *companions = nil;
+    NMV2_LOCK(self) {
+        companions = [list copy];
+        [list removeAllObjects];
+    }
+    id<MTLDevice> device = _device;
+    NMV2DeviceState *state = nm_v2_state(device);
+    id<MTLComputePipelineState> pipeline = nil;
+    if (state) {
+        NMV2_LOCK(state) { pipeline = state->_xr10Pipelines[decode ? 0 : 1]; }
+        if (!pipeline) {
+            NSError *error = nil;
+            dispatch_data_t data = dispatch_data_create(kNMXR10Kernels, sizeof(kNMXR10Kernels), nullptr, ^{});
+            id<MTLFunction> function = [[device newLibraryWithData:data error:&error] newFunctionWithName:decode ? @"nm_xr10_decode" : @"nm_xr10_encode"];
+            pipeline = function ? [device newComputePipelineStateWithFunction:function error:&error] : nil;
+            if (!pipeline) nm_v2_oslog_err("XR10 conversion unavailable: %{public}s", error.localizedDescription.UTF8String ?: "");
+            NMV2_LOCK(state) { state->_xr10Pipelines[decode ? 0 : 1] = pipeline; }
+        }
+    }
+    const BOOL internal = _xr10Internal;
+    _xr10Internal = YES;
+    id<MTLComputeCommandEncoder> encoder = pipeline ? [self computeCommandEncoder] : nil;
+    if (!encoder) {
+        NMV2_LOCK(self) { if (!_error) _error = nm_make_error(NM_V2_ERR_BACKEND, @"an XR10 surface could not be converted"); }
+    }
+    [encoder setComputePipelineState:pipeline];
+    for (NMV2Texture *companion in companions) {
+        const uint32_t mode = nm_v2_xr10::mode(companion->_desc.pixelFormat);
+        if (!decode && companion->_xr10Codes->_gpuReadOnly) continue;
+        [encoder setTexture:decode ? companion->_xr10Codes : companion atIndex:0];
+        [encoder setTexture:decode ? (companion->_xr10Alpha ?: companion->_xr10Codes) : companion->_xr10Codes atIndex:1];
+        [encoder setTexture:decode ? companion : (companion->_xr10Alpha ?: companion->_xr10Codes) atIndex:2];
+        [encoder setBytes:&mode length:sizeof mode atIndex:0];
+        [encoder dispatchThreads:MTLSizeMake(companion->_desc.width, companion->_desc.height, 1) threadsPerThreadgroup:MTLSizeMake(16, 8, 1)];
+    }
+    [encoder endEncoding];
+    _xr10Internal = internal;
+#endif
+}
+// At the commit: writes what this command buffer drew into its XR10 surfaces, presents them, and returns the command buffer that
+// has to run before it to read the others.
+- (NMV2CommandBuffer *)_finishXR10 {
+    if (_committedFlag || !_batch) return nil;
+    if (_xr10Stores.count) [self _encodeXR10:_xr10Stores decode:NO];
+    NSArray<NMV2Texture *> *presents = nil;
+    NSArray *waits = nil;
+    NMV2_LOCK(self) {
+        presents = _xr10Presents;
+        waits = _xr10Waits;
+        _xr10Presents = nil;
+        _xr10Waits = nil;
+        _xr10Used = nil;
+    }
+    for (NMV2Texture *t in presents) {
+        const int32_t rc = nm_v2_batch_present_drawable(_batch, t->_res.token_id, t->_res.token_generation, t->_res.token_kind,
+                                                        t->_res.token_flags);
+        if (rc != NM_V2_OK) NMV2_LOCK(self) { if (!_error) _error = nm_make_error(rc, @"presentDrawable rejected (XR10 surface)"); }
+    }
+    if (_xr10Loads.count == 0) return nil;
+    NMV2CommandBuffer *before = (NMV2CommandBuffer *)[_queue commandBuffer];
+    if (!before) return nil;
+    before->_xr10Internal = YES;
+    for (NSUInteger i = 0; i + 1 < waits.count; i += 2) [before encodeWaitForEvent:waits[i] value:[waits[i + 1] unsignedLongLongValue]];
+    [before _encodeXR10:_xr10Loads decode:YES];
+    return before;
+}
 - (void)_emitPendingGpuRotPresents {
     NSArray<NMV2Texture *> *rotTextures = nil;
     NMV2_LOCK(self) {
@@ -29561,6 +29781,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
 }
 - (id<MTLBlitCommandEncoder>)blitCommandEncoder {
     NM_CPUPROF_SCOPE(kNmProfBlitEnc);
+    if (_xr10Stores.count) [self _encodeXR10:_xr10Stores decode:NO];  // it may copy the codes into a buffer
     NMV2BlitCommandEncoder *enc = [[NMV2BlitCommandEncoder alloc] init];
     enc->_cmdBuf = self;
     return enc;
@@ -30434,13 +30655,16 @@ static void nm_v2_copy_promoted_linear_to_ubwc(NMV2CommandBuffer *cb,
         const MTLLoadAction cLoadAction = att.loadAction;
         dst.load_action = nm_v2_map_load_action(cLoadAction);
         dst.store_action = cStore;
+        const bool xr10Opaque = tex->_xr10FP16 && nm_v2_xr10::opaque(tex->_desc.pixelFormat);
+        if (xr10Opaque && cLoadAction == MTLLoadActionDontCare) dst.load_action = NM_LOAD_ACTION_CLEAR;  // for the alpha of 1
+        if (xr10Opaque && cLoadAction != MTLLoadActionLoad) dst.clear_value[3] = nm_v2_pack_clear_channel(tex->_nmPixelFormat, 1.0);
         if (cLoadAction == MTLLoadActionClear) {
             const MTLClearColor cc = att.clearColor;
             const uint16_t cFmt = tex->_nmPixelFormat;
             dst.clear_value[0] = nm_v2_pack_clear_channel(cFmt, cc.red);
             dst.clear_value[1] = nm_v2_pack_clear_channel(cFmt, cc.green);
             dst.clear_value[2] = nm_v2_pack_clear_channel(cFmt, cc.blue);
-            dst.clear_value[3] = nm_v2_pack_clear_channel(cFmt, cc.alpha);
+            dst.clear_value[3] = nm_v2_pack_clear_channel(cFmt, xr10Opaque ? 1.0 : cc.alpha);
         }
         rp.color_count = (uint32_t)(i + 1u);
         activeColorCount += 1u;
@@ -31094,7 +31318,7 @@ static void nm_v2_copy_promoted_linear_to_ubwc(NMV2CommandBuffer *cb,
     {
         auto texHasPhysTrack = [](NMV2Texture *t) -> BOOL {
             return t && (t->_isBufferShadow || t->_iosurfaceShadowRoot || t->_plane1ShadowRoot ||
-                         t->_iosurfaceRoot || t->_parentBuffer || t->_parentTexture);
+                         t->_iosurfaceRoot || t->_parentBuffer || t->_parentTexture || t->_xr10FP16);
         };
         BOOL anyPhysTrack = (visBuf != nil && visBuf->_physRange.byteExtent != 0ULL) ||
                             texHasPhysTrack(depth0Tex) || texHasPhysTrack(stencil0Tex);
@@ -31115,6 +31339,10 @@ static void nm_v2_copy_promoted_linear_to_ubwc(NMV2CommandBuffer *cb,
                         (rp.colors[i].store_action != NM_STORE_ACTION_DONT_CARE) ||
                         (rp.colors[i].load_action == NM_LOAD_ACTION_CLEAR);
                     nm_v2_append_texture_accesses(passAccesses, colorTextures[i], writesColor);
+                    if (!passAccesses.empty() && passAccesses.back().xr10Tex && rp.colors[i].load_action != NM_LOAD_ACTION_LOAD &&
+                        rp.render_width >= colorTextures[i]->_desc.width && rp.render_height >= colorTextures[i]->_desc.height) {
+                        passAccesses.back().overwrites = YES;
+                    }
                 }
                 if (resolveTextures[i]) {
                     nm_v2_append_texture_accesses(passAccesses, resolveTextures[i], YES);
@@ -32720,6 +32948,10 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
       destinationLevel:(NSUInteger)destinationLevel
      destinationOrigin:(MTLOrigin)destinationOrigin
                options:(MTLBlitOption)options {
+    // A copy between an XR10 surface and a buffer moves codes. (The companion has uploaded ones from the next command buffer on.)
+    if (NMV2Texture *companion = [destinationTexture isKindOfClass:[NMV2Texture class]] ? nm_v2_xr10_companion((NMV2Texture *)destinationTexture) : nil) {
+        destinationTexture = companion->_xr10Codes;
+    }
     if (![sourceBuffer isKindOfClass:[NMV2Buffer class]] ||
         ![destinationTexture isKindOfClass:[NMV2Texture class]] ||
         !_cmdBuf || !_cmdBuf->_batch || sourceSize.width == 0 || sourceSize.height == 0 ||
@@ -33565,6 +33797,10 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
  destinationBytesPerRow:(NSUInteger)destinationBytesPerRow
 destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
                 options:(MTLBlitOption)options {
+    // A copy between an XR10 surface and a buffer moves codes. (The companion has uploaded ones from the next command buffer on.)
+    if (NMV2Texture *companion = [sourceTexture isKindOfClass:[NMV2Texture class]] ? nm_v2_xr10_companion((NMV2Texture *)sourceTexture) : nil) {
+        sourceTexture = companion->_xr10Codes;
+    }
     if (![sourceTexture isKindOfClass:[NMV2Texture class]] ||
         ![destinationBuffer isKindOfClass:[NMV2Buffer class]] ||
         !_cmdBuf || !_cmdBuf->_batch || sourceSize.width == 0 || sourceSize.height == 0 ||
@@ -38150,7 +38386,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
                     return NO;
                 }
                 if (tex->_isBufferShadow || tex->_iosurfaceShadowRoot || tex->_plane1ShadowRoot ||
-                    tex->_iosurfaceRoot || tex->_parentBuffer || tex->_parentTexture) {
+                    tex->_iosurfaceRoot || tex->_parentBuffer || tex->_parentTexture || tex->_xr10FP16) {
                     nm_v2_append_texture_accesses(_slots->scratchPhysAcc, tex, texWritable);
                 }
                 const uint8_t tw = texWritable ? 1u : 0u;
@@ -39377,7 +39613,7 @@ regularIndexed:
         }
     } else if (NMV2Texture *t = nm_v2_as_texture(resource)) {
         if (t->_res.token_id != 0) {
-            const BOOL memoSafe = !(t->_isBufferShadow || t->_iosurfaceShadowRoot ||
+            const BOOL memoSafe = !(t->_isBufferShadow || t->_iosurfaceShadowRoot || t->_xr10FP16 ||
                                     t->_plane1ShadowRoot || t->_iosurfaceRoot || t->_iosurface ||
                                     t->_parentBuffer || t->_parentTexture);
             if (memoSafe && __builtin_expect(
@@ -41895,7 +42131,7 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
     // compression metadata) via the normal FP16 path. Keep the caller's
     // logical pixel format on the returned Metal object.
     if (nm_v2_xr10::usesFP16(desc.pixelFormat) &&
-        nm_v2_xr10::private2D(desc.storageMode, desc.textureType)) {
+        (!TARGET_OS_OSX || nm_v2_xr10::private2D(desc.storageMode, desc.textureType))) {
         MTLTextureDescriptor *physical = [desc copy];
         physical.pixelFormat = MTLPixelFormatRGBA16Float;
         NMV2Texture *texture = (NMV2Texture *)[self newTextureWithDescriptor:physical];
@@ -42886,6 +43122,33 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
     return props;
 }
 
+#if !TARGET_OS_OSX
+- (id<MTLTexture>)_newXR10TextureWithDescriptor:(MTLTextureDescriptor *)desc iosurface:(IOSurfaceRef)iosurface plane:(NSUInteger)plane {
+    const uint32_t mode = nm_v2_xr10::mode(desc.pixelFormat);
+    MTLTextureDescriptor *codes = [MTLTextureDescriptor
+        texture2DDescriptorWithPixelFormat:(mode & nm_v2_xr10::kWide) ? MTLPixelFormatRGBA16Uint : MTLPixelFormatR32Uint
+                                     width:desc.width height:desc.height mipmapped:NO];
+    codes.storageMode = desc.storageMode;
+    codes.usage = nm_v2_is_strict_ro_texture_usage(desc.usage) ? MTLTextureUsageShaderRead
+                                                               : MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+    NMV2Texture *surface = (NMV2Texture *)[self newTextureWithDescriptor:codes iosurface:iosurface plane:plane];
+    NMV2Texture *alpha = nil;
+    if (mode & nm_v2_xr10::kAlphaPlane) {
+        codes.pixelFormat = MTLPixelFormatR8Uint;
+        alpha = (NMV2Texture *)[self newTextureWithDescriptor:codes iosurface:iosurface plane:plane + 1];
+    }
+    if (!surface || ((mode & nm_v2_xr10::kAlphaPlane) && !alpha)) return nil;
+    MTLTextureDescriptor *physical = [desc copy];
+    physical.storageMode = MTLStorageModePrivate;
+    physical.usage |= MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+    NMV2Texture *texture = (NMV2Texture *)[self newTextureWithDescriptor:physical];
+    if (!texture) return nil;
+    texture->_desc = [desc copy];
+    texture->_xr10Codes = surface;
+    texture->_xr10Alpha = alpha;
+    return texture;
+}
+#endif
 - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)desc
                                  iosurface:(IOSurfaceRef)iosurface
                                      plane:(NSUInteger)plane {
@@ -42899,6 +43162,9 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
         nm_v2_log_nil_tex("newTextureWithDescriptor:iosurface:plane:", "msaa_iosurface_unsupported", desc, 0, 0);
         return nil;
     }
+#if !TARGET_OS_OSX
+    if (nm_v2_xr10::isXR10(desc.pixelFormat)) return [self _newXR10TextureWithDescriptor:desc iosurface:iosurface plane:plane];
+#endif
 
     const size_t planeCount = IOSurfaceGetPlaneCount(iosurface);
     if ((planeCount == 0 && plane != 0) || (planeCount > 0 && plane >= planeCount)) {
@@ -47725,6 +47991,9 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
         NmV2RenderPipelineMrtState &ms = mrtExt.mrts[i];
         ms.pixel_format = mapped;
         ms.color_write_mask = synthesizedEmptyDepthFs ? 0u : (uint8_t)nm_v2_map_color_write_mask(ca.writeMask);
+        if (physical != ca.pixelFormat && nm_v2_xr10::opaque(ca.pixelFormat)) {
+            ms.color_write_mask &= (uint8_t)nm_v2_map_color_write_mask(MTLColorWriteMaskAll & ~MTLColorWriteMaskAlpha);
+        }
         ms.blend_enable = (!synthesizedEmptyDepthFs && ca.isBlendingEnabled) ? 1u : 0u;
         ms.src_rgb_factor = (uint8_t)nm_v2_map_blend_factor(ca.sourceRGBBlendFactor);
         ms.dst_rgb_factor = (uint8_t)nm_v2_map_blend_factor(ca.destinationRGBBlendFactor);

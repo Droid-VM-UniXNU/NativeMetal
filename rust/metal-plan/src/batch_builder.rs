@@ -11777,6 +11777,10 @@ impl BatchLifecycleManager {
         registry.on_device_reset(new_as_generation)
     }
 
+    pub fn oldest_inflight_fence(&self) -> Option<u64> {
+        self.inflight.front().map(|b| b.fence.value)
+    }
+
     pub fn inflight_count(&self) -> usize {
         self.inflight.len()
     }

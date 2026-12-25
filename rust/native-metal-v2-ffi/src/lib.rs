@@ -92,6 +92,8 @@ fn desktop_resident_quota_bytes() -> u64 {
     DESKTOP_MIN_RESIDENT_BYTES
 }
 const DESKTOP_MAX_INFLIGHT_BATCHES: usize = 256;
+// From here on a commit waits for the oldest submission first; the room above is for threads that commit at the same time.
+const DESKTOP_INFLIGHT_WAIT_AT: usize = DESKTOP_MAX_INFLIGHT_BATCHES - 16;
 const DESKTOP_MAX_RECLAIMABLE_POOL_BYTES: u64 = 256 * 1024 * 1024;
 const DESKTOP_MAX_BINDLESS_DESCRIPTORS: u32 = 131_072;
 
@@ -10690,6 +10692,25 @@ pub extern "C" fn nm_v2_batch_commit_with_seeds(
     })
 }
 
+/// Holds a commit back while the device has as many submissions in flight as it tracks. A command buffer that is refused for that is
+/// work the application never sees drawn: GFXBench ALU2 lost more than sixty at its start, with several queues full at once.
+fn wait_for_inflight_room(dev: *mut NmV2Device) {
+    let d = unsafe { &*dev };
+    // Bounded: if waits retire nothing, the commit goes on and reports the limit itself.
+    for _ in 0..DESKTOP_MAX_INFLIGHT_BATCHES {
+        let oldest = match d.inner.lock() {
+            Ok(g) if g.lifecycle.inflight_count() >= DESKTOP_INFLIGHT_WAIT_AT => {
+                g.lifecycle.oldest_inflight_fence()
+            }
+            _ => return,
+        };
+        match oldest {
+            Some(fence) if nm_v2_wait_fence(dev, fence, 5_000_000_000) == NM_V2_OK => {}
+            _ => return,
+        }
+    }
+}
+
 fn batch_commit_impl(
     dev: *mut NmV2Device,
     batch: *mut NmV2CommandBatch,
@@ -10709,6 +10730,7 @@ fn batch_commit_impl(
         if b.owner_device_id != d.device_id {
             return NM_V2_ERR_INVALID_ARG;
         }
+        wait_for_inflight_room(dev);
         let next_id = d.next_batch_id.fetch_add(1, Ordering::Relaxed);
         let mut replacement = CommandPlan::empty_for_retired(
             next_id,
@@ -16829,8 +16851,7 @@ mod tests {
             NM_V2_ERR_PLAN
         );
 
-        // Verify P0 pre-submit inflight validation: filling all 256 inflight slots rejects the
-        // 257th commit BEFORE issuing any untracked kernel fence (out_fence stays 0!).
+        // More commits than there are in-flight slots: the ones past the limit wait for the oldest.
         let mut last_ok_fence = 0u64;
         for _ in 0..DESKTOP_MAX_INFLIGHT_BATCHES {
             let mut b: *mut NmV2CommandBatch = core::ptr::null_mut();
@@ -16847,8 +16868,9 @@ mod tests {
             assert_eq!(nm_v2_batch_create(dev, &mut overflow_b), NM_V2_OK);
             assert_eq!(nm_v2_batch_barrier(overflow_b, 1, 1), NM_V2_OK);
             let mut overflow_f = 0u64;
-            assert_eq!(nm_v2_batch_commit(dev, overflow_b, &mut overflow_f), NM_V2_ERR_PLAN);
-            assert_eq!(overflow_f, 0, "must fail BEFORE kernel submit_ibs issues a live fence");
+            assert_eq!(nm_v2_batch_commit(dev, overflow_b, &mut overflow_f), NM_V2_OK);
+            assert!(overflow_f > last_ok_fence, "a commit past the limit waits for the oldest one, it is not refused");
+            last_ok_fence = overflow_f;
             nm_v2_batch_destroy(overflow_b);
         }
         assert_eq!(nm_v2_device_wait_idle(dev, 1_000_000_000), NM_V2_OK);

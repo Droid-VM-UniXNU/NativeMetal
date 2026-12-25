@@ -8,6 +8,18 @@ pub const ADRENO830_CHIP_ID: u32 = 0x4405_0001;
 /// Adreno 840 of 3 slices (SM8850): Mesa `a8xx_gen2`, `CHIP.A8XX`. The one of 2 slices, `0x44050a21`, is another part.
 pub const ADRENO840_CHIP_ID: u32 = 0x4405_0A31;
 
+/// The id this tree knows a chip by. The low byte is the patch level (Mesa matches any for these three), and some hosts report it
+/// as 0: a VM's `0x43051400` is an Adreno 750. The 840 keeps its low byte, which tells its 3 slices from the 2 of `0x44050a21`.
+#[inline]
+pub const fn canonical_adreno_chip(chip_id: u32) -> u32 {
+    match chip_id >> 8 {
+        0x43_050A => ADRENO740_CHIP_ID,
+        0x43_0514 => ADRENO750_CHIP_ID,
+        0x44_0500 => ADRENO830_CHIP_ID,
+        _ => chip_id,
+    }
+}
+
 /// Hardware generation (Mesa `fd_dev_info::chip`) of a chip this tree knows, or `None`.
 #[inline]
 pub const fn adreno_chip_generation(chip_id: u32) -> Option<u32> {
@@ -336,6 +348,16 @@ mod tests {
         assert!(is_a8xx_adreno_chip(ADRENO840_CHIP_ID) && !is_a8xx_adreno_chip(ADRENO750_CHIP_ID));
         assert_eq!(adreno_chip_generation(0), None);
         assert_eq!(adreno_chip_generation(0xffff_4405_0000u64 as u32), None);
+
+        for chip in [ADRENO740_CHIP_ID, ADRENO750_CHIP_ID, ADRENO830_CHIP_ID, ADRENO840_CHIP_ID] {
+            assert_eq!(canonical_adreno_chip(chip), chip);
+        }
+        assert_eq!(canonical_adreno_chip(0x4305_1400), ADRENO750_CHIP_ID);
+        assert_eq!(canonical_adreno_chip(0x4405_0000), ADRENO830_CHIP_ID);
+        for other in [0, 0x4405_0A21, 0x4405_0A00, 0x4305_0B00] {
+            assert_eq!(canonical_adreno_chip(other), other);
+            assert_eq!(adreno_chip_generation(other), None);
+        }
 
         assert!(is_supported_adreno_chip(ADRENO740_CHIP_ID));
         assert!(is_supported_adreno_chip(ADRENO750_CHIP_ID));

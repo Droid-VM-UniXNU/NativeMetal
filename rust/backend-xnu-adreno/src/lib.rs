@@ -657,6 +657,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
 
         let mut dev_info = NativeAdrenoAbiDeviceInfo::default();
         transport.call_tunnel(method::GET_DEVICE_INFO, &[], as_bytes_mut(&mut dev_info))?;
+        dev_info.chip_id = native_metal_schema::canonical_adreno_chip(dev_info.chip_id);
         if adreno_chip_generation(dev_info.chip_id).is_none() || !emits_for(dev_info.chip_id) {
             return Err(XnuAdrenoError::UnsupportedChip(dev_info.chip_id));
         }
@@ -6485,6 +6486,12 @@ mod tests {
             XnuAdrenoBackend::new_for_emitter(unknown, 1, |_| true).err(),
             Some(XnuAdrenoError::UnsupportedChip(0x1234_5678))
         );
+
+        // A host that reports the patch level as 0 (a VM's Adreno 750) opens as the chip it is.
+        let mut masked = MockXnuTransport::default();
+        masked.chip_id = 0x4305_1400;
+        let backend = XnuAdrenoBackend::new_for_emitter(masked, 1, is_supported_adreno_chip).unwrap();
+        assert_eq!(backend.device_info().chip_id, native_metal_schema::ADRENO750_CHIP_ID);
     }
 
     #[test]

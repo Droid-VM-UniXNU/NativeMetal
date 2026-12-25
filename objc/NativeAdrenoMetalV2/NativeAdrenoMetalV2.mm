@@ -12604,7 +12604,18 @@ struct NMV2ThreadPtrScope {
     id _counterInfo;
     NSMutableArray<NMV2ResidencySet *> *_residencySets;
     NSMutableArray<NMV2TransientBO *> *_queueOqScratchIdle;
+    // The committed command buffers with completed handlers that have not run, by commit number, ascending. waitUntilCompleted returns
+    // once no earlier one is left, as with Apple's driver, whose queues complete in order: an app that waits for its last (empty)
+    // command buffer frees what the earlier buffers' handlers use (GFXBench its semaphores, which abort when freed in use).
+    std::mutex _handlerOrderMu;
+    std::condition_variable _handlerOrderCv;
+    std::vector<uint64_t> _handlersPending;
+    uint64_t _issuedHandlerSeq;
 }
+- (uint64_t)_noteCommitWithHandlers:(BOOL)hasHandlers;
+- (void)_handlersDoneForSeq:(uint64_t)seq;
+- (BOOL)_hasHandlersBefore:(uint64_t)seq;
+- (void)_waitForHandlersBefore:(uint64_t)seq;
 - (NMV2TransientBO *)_takeQueueOqScratchBo;
 - (void)_returnQueueOqScratchBo:(NMV2TransientBO *)bo;
 - (void)_purgeQueueOqScratchIdle;
@@ -12987,6 +12998,8 @@ static std::unordered_map<std::string, NMV2ProfAgg> &nm_v2_prof_map(void) {
     NmV2ResourceInfo _gpuUboStageCacheRes[16];
     uint64_t _gpuUboStageCacheDstOff[16];
     uint64_t _submitSeq;
+    uint64_t _handlerSeq;               // The commit's number in `_queue->_handlersPending`'s order (0: not committed)
+    std::atomic<bool> _handlersCounted; // It is in that list
     BOOL _completing;
     BOOL _finished;
     BOOL _countedDeferredPresent;
@@ -24290,6 +24303,34 @@ static id nm_v2_iosurface_listener_for(MTLSharedEventListener *listener, dispatc
     if (_rtSubmitExecutor) _rtSubmitExecutor->stop();
     if (_rtCallbackExecutor) _rtCallbackExecutor->stop();
 }
+- (uint64_t)_noteCommitWithHandlers:(BOOL)hasHandlers {
+    std::lock_guard<std::mutex> g(_handlerOrderMu);
+    const uint64_t seq = ++_issuedHandlerSeq;
+    if (hasHandlers) _handlersPending.push_back(seq);
+    return seq;
+}
+- (void)_handlersDoneForSeq:(uint64_t)seq {
+    {
+        std::lock_guard<std::mutex> g(_handlerOrderMu);
+        const auto at = std::lower_bound(_handlersPending.begin(), _handlersPending.end(), seq);
+        if (at == _handlersPending.end() || *at != seq) return;
+        _handlersPending.erase(at);
+    }
+    _handlerOrderCv.notify_all();
+}
+- (BOOL)_hasHandlersBefore:(uint64_t)seq {
+    std::lock_guard<std::mutex> g(_handlerOrderMu);
+    return !_handlersPending.empty() && _handlersPending.front() < seq;
+}
+- (void)_waitForHandlersBefore:(uint64_t)seq {
+    std::unique_lock<std::mutex> g(_handlerOrderMu);
+    // Bounded: a handler that itself waits for this thread would otherwise never let go.
+    if (!_handlerOrderCv.wait_for(g, std::chrono::seconds(5), [&] {
+            return _handlersPending.empty() || _handlersPending.front() >= seq;
+        })) {
+        nm_v2_oslog_err("waitUntilCompleted: an earlier command buffer's handler has not returned for 5 s");
+    }
+}
 static constexpr NSUInteger kNMV2QueueOqScratchMaxIdle = 8u;
 - (NMV2TransientBO *)_takeQueueOqScratchBo {
     NMV2TransientBO *bo = nil;
@@ -24719,6 +24760,10 @@ static constexpr NSUInteger kNMV2QueueOqScratchMaxIdle = 8u;
             cb->_canCoalesceFollowerAtCommit = baseCoalesce;
             cb->_canCoalesceLeaderAtCommit = baseCoalesce && !cb->_hasTailSignalsAtCommit;
         }
+        BOOL hasHandlers = NO;
+        NMV2_LOCK(cb) { hasHandlers = !cb->_completedHandlers.empty(); }
+        cb->_handlerSeq = [self _noteCommitWithHandlers:hasHandlers];
+        cb->_handlersCounted.store(hasHandlers, std::memory_order_release);
         cb->_committedFlag = YES;
         newlyCommitted = YES;
         [_inFlightCommitted addObject:cb];
@@ -25313,6 +25358,10 @@ static NMV2VideoLease *nm_v2_create_video_lease(NSArray *objects) NS_RETURNS_RET
     _completedHandlersDone = YES;
     if (_waitCondWaiters > 0u) [_waitCond broadcast];
     [_waitCond unlock];
+    [self _releaseHandlerOrder];
+}
+- (void)_releaseHandlerOrder {
+    if (_handlersCounted.exchange(false, std::memory_order_acq_rel)) [_queue _handlersDoneForSeq:_handlerSeq];
 }
 // Handlers for the queue's own `_callbackQueue` run on its real-time callback executor when it has one;
 // a client-set completionQueue is always used as is.
@@ -28896,6 +28945,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
     [self _ensureSubmittedIfOnSubmitQueue];
     NMV2DeviceState *st = nm_v2_state(_device);
     const BOOL onPresentQ = (st && dispatch_get_specific(&kNMV2PresentQueueKey) == (__bridge void *)st);
+    BOOL ordered = NO; // Every handler has run, of this command buffer: then of the earlier ones too, before this returns.
     [_waitCond lock];
     for (;;) {
         const BOOL reentrant = [self _isOccupyingCallbackQueueLocked];
@@ -28904,6 +28954,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
                 break;
             }
         } else if (reentrant ? _completionStatePublished : _completedHandlersDone) {
+            ordered = !reentrant;
             break;
         }
         if (st && st->_dev && !onPresentQ && !reentrant) {
@@ -28939,6 +28990,9 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
         _waitCondWaiters -= 1u;
     }
     [_waitCond unlock];
+    if (ordered && _queue && _handlerSeq != 0u && [_queue _hasHandlersBefore:_handlerSeq]) {
+        [_queue _waitForHandlersBefore:_handlerSeq];
+    }
 }
 - (id<MTLBlitCommandEncoder>)blitCommandEncoder {
     NM_CPUPROF_SCOPE(kNmProfBlitEnc);
@@ -30657,6 +30711,7 @@ static void nm_v2_copy_promoted_linear_to_ubwc(NMV2CommandBuffer *cb,
     return enc;
 }
 - (void)dealloc {
+    [self _releaseHandlerOrder];
     if (_committedShadowWriteRoots.count > 0 || _committedDirectWriteId != 0ULL) {
         NMV2DeviceState *st = nm_v2_state(_device);
         if (st) {

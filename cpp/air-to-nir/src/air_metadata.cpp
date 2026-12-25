@@ -154,6 +154,10 @@ AirArgMeta parse_arg_node(const AirModule &mod, const AirMetadata &node) {
             arg.is_by_val_constant = true;
         } else if (key == "air.indirect_buffer") {
             arg.kind = AirArgKind::ArgumentBuffer;
+        } else if (key == "air.command_buffer") {
+            // An indirect command buffer: the address of its records (icb_layout.h).
+            arg.kind = AirArgKind::Buffer;
+            arg.address_space = 1u;
         } else if (key == "air.visible_function_table") {
             arg.kind = AirArgKind::VisibleFunctionTable;
         } else if (key == "air.struct_type_info") {

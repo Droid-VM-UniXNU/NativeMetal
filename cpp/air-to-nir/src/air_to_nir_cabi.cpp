@@ -950,6 +950,7 @@ constexpr uint32_t kMtlDataPointer = 60u;
 constexpr uint32_t kMtlDataLong    = 103u;
 constexpr uint32_t kMtlDataULong   = 107u;
 constexpr uint32_t kMtlDataVft     = 115u;
+constexpr uint32_t kMtlDataIcb     = 80u;  // MTLDataTypeIndirectCommandBuffer
 
 constexpr uint32_t kReflNoneIdx = 0xFFFFFFFFu;
 
@@ -1036,6 +1037,7 @@ uint32_t parse_mtl_data_type_name(const std::string &raw) {
     if (s.find("texture") != std::string::npos || s.find("depth") != std::string::npos) return kMtlDataTexture;
     if (s == "sampler") return kMtlDataSampler;
     if (s.find("visible_function_table") != std::string::npos) return kMtlDataVft;
+    if (s == "command_buffer") return kMtlDataIcb;
 
     auto match_mat = [](const std::string &n, const char *base, uint32_t base_id) -> uint32_t {
         const size_t bl = std::strlen(base);
@@ -1593,7 +1595,8 @@ struct ArgBufLayoutBuilder {
                             kind = NM_AIR_ARGBUF_TEXTURE; have_kind = true;
                         } else if (ik == "air.sampler") {
                             kind = NM_AIR_ARGBUF_SAMPLER; have_kind = true;
-                        } else if (ik == "air.visible_function_table") {
+                        } else if (ik == "air.visible_function_table" || ik == "air.command_buffer") {
+                            // An 8-byte handle the encoder writes with a setter of its own.
                             kind = NM_AIR_ARGBUF_VFT; have_kind = true;
                         } else if (ik == "air.indirect_constant") {
                             kind = NM_AIR_ARGBUF_CONSTANT; have_kind = true;

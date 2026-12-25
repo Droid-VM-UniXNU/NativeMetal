@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #include "air_to_nir_internal.hpp"
+#include "air_to_nir/icb_layout.h"
 
 #include <algorithm>
 #include <cmath>
@@ -9527,8 +9528,69 @@ private:
             return true;
         }
 
+        if (name.size() > 0 && contains(name, "_render_command")) {
+            return lower_render_command(name, args);
+        }
+
         // Contract 7 strict honesty: never silently drop an unsupported intrinsic!
         return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, "unsupported AIR/LLVM intrinsic: " + name);
+    }
+
+    // render_command's methods: write the command's record in the indirect command buffer
+    // (icb_layout.h). The draws and reset() only: a record has no room for a pipeline state or a
+    // buffer, which come from the CPU's side of the command or from the encoder.
+    bool lower_render_command(const std::string &name, const std::vector<AirVal> &args) {
+        const bool is_reset = name == "air.reset_render_command";
+        const bool is_draw = name == "air.draw_primitives_render_command";
+        const bool is_indexed = starts_with(name, "air.draw_indexed_primitives_render_command.");
+        const bool index32 = is_indexed && contains(name, "i32");
+        const size_t want_args = is_reset ? 2u : (is_draw ? 7u : 8u);
+        if ((!is_reset && !is_draw && !is_indexed) || args.size() < want_args) {
+            return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, "unsupported AIR/LLVM intrinsic: " + name);
+        }
+        if (!args[0].is_ptr || args[0].ptr.kind != PtrKind::GlobalAddr || !args[1].ssa) {
+            return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, name + " without the address of its command buffer");
+        }
+        const auto u32_arg = [&](size_t i) { return as_u32(args[i].ssa); };
+        nir_def *record = nir_iadd(&b_, effective_global_va(args[0].ptr),
+                                   nir_imul_imm(&b_, nir_u2u64(&b_, u32_arg(1)), NM_ICB_RECORD_BYTES));
+        const auto store = [&](nir_def *v, uint32_t offset) {
+            struct _nir_store_global_indices idx{};
+            idx.write_mask = (1u << v->num_components) - 1u;
+            idx.align_mul = NM_ICB_RECORD_BYTES;
+            idx.align_offset = offset;
+            _nir_build_store_global(&b_, v, nir_iadd_imm(&b_, record, offset), idx);
+        };
+        nir_def *zero = nir_imm_int(&b_, 0), *one = nir_imm_int(&b_, 1);
+        if (is_reset) {
+            store(nir_vec4(&b_, zero, zero, zero, zero), 0u);
+            store(nir_vec4(&b_, zero, nir_imm_int(&b_, NM_ICB_KIND_NONE), zero, one), 16u);
+            return true;
+        }
+        for (size_t i = 1; i < want_args; ++i) {
+            if (is_indexed && i == 4u) continue;
+            if (!args[i].ssa) return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, name + " operand is not a value");
+        }
+        if (is_draw) {
+            // (buffer, command, primitive, start, count, instances, base instance)
+            store(nir_vec4(&b_, u32_arg(4), u32_arg(5), u32_arg(3), u32_arg(6)), 0u);
+            store(nir_vec4(&b_, zero, nir_imm_int(&b_, NM_ICB_KIND_DRAW), u32_arg(2), one), 16u);
+            return true;
+        }
+        // (buffer, command, primitive, count, indices, instances, base vertex, base instance)
+        nir_def *indices = args[4].is_ptr ? materialize_buffer_va(args[4].ptr) : nullptr;
+        if (!indices) return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, name + " without the address of its indices");
+        struct _nir_load_global_indices load{};
+        load.align_mul = NM_ICB_RECORD_BYTES;
+        load.align_offset = NM_ICB_RECORD_INDEX_BASE_OFFSET;
+        nir_def *base = nir_pack_64_2x32(&b_, _nir_build_load_global(
+            &b_, 2, 32, nir_iadd_imm(&b_, record, NM_ICB_RECORD_INDEX_BASE_OFFSET), load));
+        nir_def *first = nir_u2u32(&b_, nir_ushr_imm(&b_, nir_isub(&b_, indices, base), index32 ? 2 : 1));
+        store(nir_vec4(&b_, u32_arg(3), u32_arg(5), first, u32_arg(6)), 0u);
+        store(nir_vec4(&b_, u32_arg(7), nir_imm_int(&b_, index32 ? NM_ICB_KIND_INDEXED32 : NM_ICB_KIND_INDEXED16),
+                       u32_arg(2), one), 16u);
+        store(nir_unpack_64_2x32(&b_, indices), NM_ICB_RECORD_INDEX_ADDRESS_OFFSET);
+        return true;
     }
 
     bool emit_stage_outputs(const AirVal &ret_val) {

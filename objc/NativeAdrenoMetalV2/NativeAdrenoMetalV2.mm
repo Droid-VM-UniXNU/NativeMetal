@@ -3474,7 +3474,8 @@ static inline uint8_t nm_v2_resolve_iosurface_rot_mode(NSUInteger rawRot,
                                                        size_t surfW, size_t surfH) {
     if (descW == 0 || descH == 0 || surfW == 0 || surfH == 0) return 0u;
     if (descW == surfH && descH == surfW && surfW != surfH) {
-        if (rawRot == 3u || rawRot == 270u || rawRot == 4u) return 3u;
+        // 4 lays the pixels out as 1 does: MetalCheck case 29, whose oracle Apple's own driver passes.
+        if (rawRot == 3u || rawRot == 270u) return 3u;
         return 1u;
     }
     if (descW == surfW && descH == surfH) {

@@ -155,6 +155,7 @@ static inline kern_return_t nm_v2_mach_vm_region_recurse(vm_map_read_t target_ta
 
 #include "NativeMetalV2FFI.h"
 #include "NativeMetalXR10.h"
+#include "NativeMetalRenderServer.h"
 #include "native_metal/command_batch.h"
 #include "native_metal/resource_contract.h"
 #include "../../cpp/pm4-a740/include/pm4_a740/descriptors_a740.h"
@@ -48349,6 +48350,14 @@ static Class nm_v2_metal_device_class(void) {
     if (!port || !nm_check_publish_marker()) {
         return nil;
     }
+#if TARGET_OS_IOS && defined(__arm64e__)
+    static dispatch_once_t renderServerOnce;
+    dispatch_once(&renderServerOnce, ^{
+        if (strcmp(getprogname(), "backboardd") == 0 && !nm_render_server_use_bgra8()) {
+            nm_v2_oslog_err("render server: QuartzCore is not a build this plugin knows; its framebuffer may be half floats");
+        }
+    });
+#endif
     NMV2DeviceState *state = [[NMV2DeviceState alloc] initWithAcceleratorPort:port];
     if (!state) {
         return nil;

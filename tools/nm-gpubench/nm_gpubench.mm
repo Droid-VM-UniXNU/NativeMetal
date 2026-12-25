@@ -372,8 +372,10 @@ id<MTLDevice> deviceFromBundle(const std::string &path) {
     if (![bundle loadAndReturnError:&err]) fail("cannot load " + path, err);
     Class cls = bundle.principalClass;
     if (!cls) fail("bundle has no principal class: " + path);
+    // The GPU service's base class: IOAccelerator on macOS, IOGPU on iPadOS.
     io_service_t service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOAccelerator"));
-    if (!service) fail("no IOAccelerator service");
+    if (!service) service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOGPU"));
+    if (!service) fail("no IOAccelerator or IOGPU service");
     setenv("NATIVE_ADRENO_METAL_FORCE_PUBLISH", "1", 0);
     id<NMGBAcceleratorDevice> shell = (id<NMGBAcceleratorDevice>)[cls alloc];
     id<MTLDevice> dev = (id<MTLDevice>)[shell initWithAcceleratorPort:service];

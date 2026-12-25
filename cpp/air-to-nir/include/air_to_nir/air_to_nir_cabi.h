@@ -190,6 +190,62 @@ typedef struct NmAirStitchGraph {
     uint32_t                   function_count;
 } NmAirStitchGraph;
 
+/* A post-tessellation vertex function runs as the evaluation (DS) stage and reads its control points from the vertex buffers
+ * itself. The two stages before it are fixed (nm_air_compile_tess_stages). What a draw brings is in one block, whose address is the
+ * 32nd entry of the stage's buffer address table (descriptor slot 31, byte NM_AIR_TESS_DRAW_TABLE_OFFSET). */
+#define NM_AIR_TESS_DRAW_TABLE_OFFSET 248u
+#define NM_AIR_TESS_MAX_ATTRS         31u
+/* Where the fixed vertex stage takes its system values (r0.x, r0.y, r0.z). */
+#define NM_AIR_TESS_HEADER_REGID      0u
+#define NM_AIR_TESS_REL_PATCH_REGID   1u
+#define NM_AIR_TESS_PRIMITIVE_REGID   2u
+
+typedef enum NmAirPatchStep {
+    NM_AIR_PATCH_STEP_CONSTANT      = 0,
+    NM_AIR_PATCH_STEP_CONTROL_POINT = 1,
+    NM_AIR_PATCH_STEP_PATCH         = 2,
+    NM_AIR_PATCH_STEP_INSTANCE      = 3,
+} NmAirPatchStep;
+
+typedef struct NmAirPatchAttr {
+    uint32_t location;      /* [[attribute(n)]] */
+    uint32_t buffer_index;
+    uint32_t offset;
+    uint32_t format;        /* MTLVertexFormat */
+    uint32_t stride;
+    uint32_t step;          /* NmAirPatchStep */
+    uint32_t step_rate;
+} NmAirPatchAttr;
+
+typedef struct NmAirTessRequest {
+    uint32_t       partition;       /* MTLTessellationPartitionMode: 0 pow2, 1 integer, 2 fractional odd, 3 fractional even */
+    uint32_t       ccw;             /* output winding order is counter-clockwise */
+    uint32_t       cp_index_type;   /* MTLTessellationControlPointIndexType: 0 none, 1 uint16, 2 uint32 */
+    uint32_t       factor_step;     /* MTLTessellationFactorStepFunction: 0 constant, 1 patch, 2 instance, 3 patch and instance */
+    uint32_t       factor_scale;    /* tessellationFactorScaleEnabled */
+    uint32_t       max_factor;
+    uint32_t       control_points;  /* for a function that takes any number */
+    uint32_t       attr_count;
+    NmAirPatchAttr attrs[NM_AIR_TESS_MAX_ATTRS];
+} NmAirTessRequest;
+
+/* The block of one draw. */
+typedef struct NmAirTessDraw {
+    uint64_t factor_va;             /* MTL{Triangle,Quad}TessellationFactorsHalf */
+    uint64_t patch_index_va;        /* 0 = none */
+    uint64_t cp_index_va;
+    uint64_t factor_bo_va;          /* the buffers PC_TESS_BASE and the stages share */
+    uint64_t param_bo_va;
+    uint32_t factor_instance_stride;
+    float    factor_scale;
+    uint32_t control_points;
+    uint32_t reserved;
+} NmAirTessDraw;
+
+/* Bytes the control stage writes for each patch: the factors (NM_AIR_TESS_FACTOR_STRIDE) and {patch, instance}. */
+#define NM_AIR_TESS_PARAM_STRIDE 64u
+#define NM_AIR_TESS_FACTOR_STRIDE(quad) ((quad) ? 28u : 20u)
+
 typedef struct NmAirCompileRequest {
     /* Provide EITHER metallib_bytes (+ function_name) OR bitcode_bytes directly
      * (or both NULL with stitched_functions for a standalone stitched entry function). */
@@ -228,6 +284,9 @@ typedef struct NmAirCompileRequest {
     uint32_t                         ubo_spec_slots[NM_AIR_MAX_UBO_DIV_SPECS];
     uint32_t                         ubo_spec_offsets[NM_AIR_MAX_UBO_DIV_SPECS];
     uint32_t                         ubo_spec_values[NM_AIR_MAX_UBO_DIV_SPECS];
+
+    /* Required for a post-tessellation vertex function (zero-init safe). */
+    const NmAirTessRequest          *tess;
 } NmAirCompileRequest;
 
 /* Deterministic A740 bindless descriptor slot map (desc_set = 0 / 1):
@@ -384,8 +443,8 @@ typedef struct NmAirReflection {
     uint32_t cs_num_workgroups_constid;/* Driver-param const offset or 0xFC */
 
     /* Hardware VS system-value & fixed-function output regids (0xFC = unused). */
-    uint32_t vs_vertex_id_regid;       /* VFD_CNTL_1.REGID4VTX */
-    uint32_t vs_instance_id_regid;     /* VFD_CNTL_1.REGID4INST */
+    uint32_t vs_vertex_id_regid;       /* VFD_CNTL_1.REGID4VTX; post-tessellation: relative patch id */
+    uint32_t vs_instance_id_regid;     /* VFD_CNTL_1.REGID4INST; post-tessellation: tessellation coordinate (x, y) */
     uint32_t vs_pos_regid;             /* VARYING_SLOT_POS output regid */
     uint32_t vs_psize_regid;           /* VARYING_SLOT_PSIZ output regid */
     uint32_t vs_layer_regid;           /* VARYING_SLOT_LAYER output regid */
@@ -468,6 +527,8 @@ typedef struct NmAirFunctionDesc {
     uint32_t lang_minor;
     uint64_t bitcode_size;
     uint8_t  sha256[32];
+    uint32_t patch_type;             /* MTLPatchType: 0 none, 1 triangle, 2 quad (post-tessellation vertex function) */
+    int32_t  patch_control_points;   /* -1 = any number */
 } NmAirFunctionDesc;
 
 NmAirStatus nm_air_compiler_create(uint32_t chip_id, NmAirCompiler **out_compiler);
@@ -615,6 +676,11 @@ void        nm_air_free_inspected_argument_buffer(NmAirInspectedArgBuf *argbuf);
 NmAirStatus nm_air_compile(NmAirCompiler *compiler,
                            const NmAirCompileRequest *req,
                            NmAirCompiledShader *out_shader);
+
+/* The vertex and control stages in front of a post-tessellation vertex function (quad or triangle patches). They depend on the
+ * partition mode, the factor step function, whether the factors are scaled and the largest factor only. */
+NmAirStatus nm_air_compile_tess_stages(NmAirCompiler *compiler, const NmAirTessRequest *tess, uint32_t quad, uint32_t capture_disasm,
+                                       NmAirCompiledShader *out_vertex, NmAirCompiledShader *out_control);
 
 /* Deep-copy an NmAirCompiledShader (IR3 binary, optional debug/error text, and reflection tables)
  * so coalesced concurrent callers own independent buffers freed via nm_air_shader_free(). */

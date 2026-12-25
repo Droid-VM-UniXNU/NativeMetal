@@ -311,12 +311,13 @@ unsafe extern "C" {
     ) -> i32;
     fn nm_pm4_a740_last_error_detail() -> *const core::ffi::c_char;
     fn nm_pm4_a740_supports_chip(chip_id: u32) -> u32;
-    fn nm_pm4_a740_compile_pso_draw_state_for_chip(
+    fn nm_pm4_a740_compile_tess_pso_draw_state_for_chip(
         chip_id: u32,
         pl: *const native_metal_schema::NmRenderPipelinePayload,
         mrt_ext: *const native_metal_schema::NmRenderPipelineMrtExtPayload,
         link_ext: *const native_metal_schema::NmRenderPipelineLinkageExtPayload,
         ext2: *const native_metal_schema::NmRenderPipelineExt2Payload,
+        tess: *const core::ffi::c_void,
         out_words: *mut u32,
         out_capacity_words: u32,
         out_word_count: *mut u32,
@@ -4885,6 +4886,34 @@ pub extern "C" fn nm_v2_compile_pso_draw_state(
     max_dwords: u32,
     out_written_dwords: *mut u32,
 ) -> i32 {
+    nm_v2_compile_tess_pso_draw_state(
+        dev,
+        desc,
+        mrt_ext,
+        linkage_ext,
+        ext2,
+        core::ptr::null(),
+        out_dwords,
+        max_dwords,
+        out_written_dwords,
+    )
+}
+
+/// The same for a tessellation pipeline: `tess` is the `NmTessStages` of the two fixed stages in front of
+/// the evaluation stage (null = no tessellation).
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn nm_v2_compile_tess_pso_draw_state(
+    dev: *mut NmV2Device,
+    desc: *const NmV2RenderPipelineDesc,
+    mrt_ext: *const NmV2RenderPipelineMrtExt,
+    linkage_ext: *const NmV2RenderPipelineLinkageExt,
+    ext2: *const NmV2RenderPipelineExt2,
+    tess: *const core::ffi::c_void,
+    out_dwords: *mut u32,
+    max_dwords: u32,
+    out_written_dwords: *mut u32,
+) -> i32 {
     guard_ffi(|| {
         if dev.is_null()
             || desc.is_null()
@@ -4930,12 +4959,13 @@ pub extern "C" fn nm_v2_compile_pso_draw_state(
         #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
         {
             let st = unsafe {
-                nm_pm4_a740_compile_pso_draw_state_for_chip(
+                nm_pm4_a740_compile_tess_pso_draw_state_for_chip(
                     pso_chip_id,
                     &pso_pl,
                     mrt_pl.as_ref().map_or(core::ptr::null(), |m| m as *const _),
                     link.as_ref().map_or(core::ptr::null(), |l| l as *const _),
                     ext2_opt.as_ref().map_or(core::ptr::null(), |e| e as *const _),
+                    tess,
                     out_dwords,
                     max_dwords,
                     out_written_dwords,
@@ -4949,7 +4979,7 @@ pub extern "C" fn nm_v2_compile_pso_draw_state(
         }
         #[cfg(not(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock"))))]
         {
-            let _ = (&pso_pl, &mrt_pl, &link, &ext2_opt, pso_chip_id);
+            let _ = (&pso_pl, &mrt_pl, &link, &ext2_opt, pso_chip_id, tess);
             // Non-macOS / `cargo test` deterministic mock (real C++ compiler is verified by
             // `pm4_a740_test` + macOS ObjC++ host test linking `libpm4_a740.a`).
             if max_dwords < 4 {
@@ -5939,6 +5969,8 @@ fn map_prim_type(v: u32) -> Option<PrimitiveType> {
         4 => Some(PrimitiveType::TriangleStrip),
         5 => Some(PrimitiveType::LineLoop),
         6 => Some(PrimitiveType::TriangleFan),
+        7 => Some(PrimitiveType::TrianglePatch),
+        8 => Some(PrimitiveType::QuadPatch),
         _ => None,
     }
 }
@@ -9184,6 +9216,8 @@ pub const NM_V2_DRAW_BUNDLE_DRAW_DIRECT: u32 = 1 << 14;
 pub const NM_V2_DRAW_BUNDLE_DRAW_INDEXED: u32 = 1 << 15;
 pub const NM_V2_DRAW_BUNDLE_VS_CONSTS_INDIRECT: u32 = 1 << 16;
 pub const NM_V2_DRAW_BUNDLE_FS_CONSTS_INDIRECT: u32 = 1 << 17;
+/// The vertex function runs as the evaluation stage: its UBO and constants go to that stage.
+pub const NM_V2_DRAW_BUNDLE_TESS: u32 = 1 << 18;
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
@@ -10377,9 +10411,10 @@ pub extern "C" fn nm_v2_batch_commit_draw_bundle(
                     return Err(NM_V2_ERR_PLAN);
                 }
             }
+            let vs_stage = if (f & NM_V2_DRAW_BUNDLE_TESS) != 0 { 2 } else { 0 };
             if (f & NM_V2_DRAW_BUNDLE_VS_UBO) != 0
                 && p.set_shader_ubo(
-                    0,
+                    vs_stage,
                     bnd.vs_ubo_idx,
                     token_from_raw(bnd.vs_ubo_id, bnd.vs_ubo_gen, bnd.vs_ubo_kind, bnd.vs_ubo_flags),
                     bnd.vs_ubo_offset,
@@ -10431,12 +10466,12 @@ pub extern "C" fn nm_v2_batch_commit_draw_bundle(
                 }
             }
             if let Some(data) = vs_consts {
-                if p.set_graphics_constants_slice(0, bnd.vs_consts_dst_off_vec4s, data).is_err() {
+                if p.set_graphics_constants_slice(vs_stage, bnd.vs_consts_dst_off_vec4s, data).is_err() {
                     return Err(NM_V2_ERR_PLAN);
                 }
             } else if (f & NM_V2_DRAW_BUNDLE_VS_CONSTS_INDIRECT) != 0
                 && p.set_graphics_constants_indirect(
-                    0,
+                    vs_stage,
                     bnd.vs_consts_dst_off_vec4s,
                     token_from_raw(
                         bnd.vs_consts_bo_id,
@@ -20761,7 +20796,9 @@ mod tests {
     fn gles_line_loop_and_triangle_fan_emit() {
         assert_eq!(map_prim_type(5), Some(PrimitiveType::LineLoop));
         assert_eq!(map_prim_type(6), Some(PrimitiveType::TriangleFan));
-        assert_eq!(map_prim_type(7), None);
+        assert_eq!(map_prim_type(7), Some(PrimitiveType::TrianglePatch));
+        assert_eq!(map_prim_type(8), Some(PrimitiveType::QuadPatch));
+        assert!(map_prim_type(9).is_none());
 
         let mut dev: *mut NmV2Device = core::ptr::null_mut();
         assert_eq!(nm_v2_device_create(0, &mut dev), NM_V2_OK);

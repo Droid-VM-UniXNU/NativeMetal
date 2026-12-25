@@ -52,6 +52,10 @@ NirBuildOutput lower_air_to_nir(struct ir3_compiler *compiler,
                                 const AirModule &mod,
                                 const AirEntryPointMeta &entry,
                                 const LoweringOptions &opts);
+
+// The fixed vertex (control false) or control stage in front of a post-tessellation vertex function.
+LoweringResult compile_tess_stage(void *mesa_ir3_compiler, uint32_t chip_id, const NmAirTessRequest &req, bool quad, bool control,
+                                  bool capture_disasm);
 #endif
 
 } // namespace nm::air

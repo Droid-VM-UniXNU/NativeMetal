@@ -104,6 +104,9 @@ enum NmPrimitiveType {
     NM_PRIM_TRIANGLE_STRIP = 4,
     NM_PRIM_LINE_LOOP      = 5,
     NM_PRIM_TRIANGLE_FAN   = 6,
+    /* One patch per vertex, for a pipeline with NM_EXT2_FLAG_TESS (its control points are read by the shader). */
+    NM_PRIM_TRIANGLE_PATCH = 7,
+    NM_PRIM_QUAD_PATCH     = 8,
 };
 
 enum NmCullMode {
@@ -537,6 +540,12 @@ typedef struct NmRenderPipelineMrtState {
 #define NM_EXT2_FLAG_RASTER_DISCARD        (1u << 5)
 #define NM_EXT2_FLAG_LOGIC_OP_ENABLE       (1u << 6)
 #define NM_EXT2_FLAG_DEPTH_CLIP_NEG1_TO_1  (1u << 7)
+/* The vertex program is the evaluation stage of a tessellation pipeline: the two stages in front of it are only in the prebuilt
+ * state (nm_pm4_a740_compile_tess_pso_draw_state_for_chip). ext2.reserved1 = their constant lengths, vertex | control << 16. */
+#define NM_EXT2_FLAG_TESS                  (1u << 12)
+#define NM_EXT2_FLAG_TESS_CCW              (1u << 13)
+#define NM_EXT2_FLAG_TESS_SPACING_SHIFT    14u  /* a6xx_tess_spacing: 0 equal, 2 fractional odd, 3 fractional even */
+#define NM_EXT2_FLAG_TESS_SPACING_MASK     (3u << NM_EXT2_FLAG_TESS_SPACING_SHIFT)
 #define NM_EXT2_FLAG_LOGIC_OP_SHIFT        8u
 #define NM_EXT2_FLAG_LOGIC_OP_MASK       (0xFu << NM_EXT2_FLAG_LOGIC_OP_SHIFT)
 

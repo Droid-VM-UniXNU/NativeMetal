@@ -2297,7 +2297,7 @@ static NmEmitStatus emit_command_batch_opts_for(const uint8_t *batch_bytes, size
         };
         auto a8_note_const_load = [&](uint32_t stage, uint32_t dst_off, uint32_t num_vec4s,
                                       uint32_t payload_off, uint32_t payload_bytes, uint64_t src_va) {
-            if (CHIP < A8XX || (stage != 0u && stage != 4u) || num_vec4s == 0u) return;
+            if (CHIP < A8XX || (stage != 0u && stage != 2u && stage != 4u) || num_vec4s == 0u) return;
             // Fast path: when a single live load covers the exact same range (common per-draw VS/FS
             // uniform update), overwrite it in place without erase+push churn.
             if (pstate.a8_consts.size() == 1u) {
@@ -2428,6 +2428,7 @@ static NmEmitStatus emit_command_batch_opts_for(const uint8_t *batch_bytes, size
                 }
                 // A8XX: the bind's SP_UPDATE_CNTL invalidates shader state; replay the live
                 // constant loads before the next draw rather than rely on them surviving it.
+                std::erase_if(pstate.a8_consts, [](const auto &e) { return e.stage == 2u; });  // sent again with a tessellation pipeline
                 for (auto &e : pstate.a8_consts) e.stale = true;
                 const uint64_t sds_va = c.inline_args[2];
                 const uint64_t sds_dw_raw = c.inline_args[3];
@@ -3557,7 +3558,7 @@ static NmEmitStatus emit_command_batch_opts_for(const uint8_t *batch_bytes, size
                 const uint32_t binst = static_cast<uint32_t>(c.inline_args[2] >> 32);
                 if (!record_only) {
                     const uint32_t oq_dw = (pstate.oq_slot_idx >= 0 && !pstate.oq_hw_open) ? 8u : 0u;
-                    rs = dst_writer.ensure_budget(38u + oq_dw + a8_const_replay_dwords(), n_new_bo, n_rel,
+                    rs = dst_writer.ensure_budget(40u + oq_dw + a8_const_replay_dwords(), n_new_bo, n_rel,
                                                   NM_IB_SEG_CONTAINS_RENDER_PASS);
                     if (rs != NM_EMIT_OK) return rs;
                     rs = attach_refs_for(idx);
@@ -3712,7 +3713,7 @@ static NmEmitStatus emit_command_batch_opts_for(const uint8_t *batch_bytes, size
                 const uint32_t stride = static_cast<uint32_t>(c.inline_args[2] & 0xFFFFFFFFu);
                 if (!record_only) {
                     const uint32_t oq_dw = (pstate.oq_slot_idx >= 0 && !pstate.oq_hw_open) ? 8u : 0u;
-                    rs = dst_writer.ensure_budget(32u + oq_dw + a8_const_replay_dwords(), n_new_bo, n_rel,
+                    rs = dst_writer.ensure_budget(34u + oq_dw + a8_const_replay_dwords(), n_new_bo, n_rel,
                                                   NM_IB_SEG_CONTAINS_RENDER_PASS);
                     if (rs != NM_EMIT_OK) return rs;
                     rs = attach_refs_for(idx);
@@ -3773,7 +3774,7 @@ static NmEmitStatus emit_command_batch_opts_for(const uint8_t *batch_bytes, size
                 }
                 if (!record_only) {
                     const uint32_t oq_dw = (pstate.oq_slot_idx >= 0 && !pstate.oq_hw_open) ? 8u : 0u;
-                    rs = dst_writer.ensure_budget(38u + oq_dw + a8_const_replay_dwords(), n_new_bo, n_rel,
+                    rs = dst_writer.ensure_budget(40u + oq_dw + a8_const_replay_dwords(), n_new_bo, n_rel,
                                                   NM_IB_SEG_CONTAINS_RENDER_PASS);
                     if (rs != NM_EMIT_OK) return rs;
                     rs = attach_refs_for(idx);
@@ -11768,7 +11769,8 @@ static NmEmitStatus compile_pso_draw_state_words(
     const NmRenderPipelineExt2Payload *ext2,
     uint32_t *out_words,
     uint32_t out_capacity_words,
-    uint32_t *out_word_count) {
+    uint32_t *out_word_count,
+    const NmTessStages *tess = nullptr) {
     if (!pl || !out_words || !out_word_count) {
         return NM_EMIT_ERR_INVALID_ARGUMENT;
     }
@@ -11788,7 +11790,7 @@ static NmEmitStatus compile_pso_draw_state_words(
         NmEmitStatus st = w.ensure_budget(512u, 0, 0, NM_IB_SEG_CONTAINS_RENDER_PASS);
         if (st != NM_EMIT_OK) return st;
         st = binning ? nm::pm4::emit_render_pipeline_state_binning_immutable(w, *pl, mrt_ext, link_ext, ext2)
-                     : nm::pm4::emit_render_pipeline_state_immutable(w, *pl, mrt_ext, link_ext, ext2);
+                     : nm::pm4::emit_render_pipeline_state_immutable(w, *pl, mrt_ext, link_ext, ext2, tess);
         if (st != NM_EMIT_OK) return st;
         nm::pm4::SegmentedBatch batch{};
         st = w.finish(batch);
@@ -11848,6 +11850,20 @@ NmEmitStatus nm_pm4_a740_compile_pso_draw_state_for_chip(
     uint32_t *out_word_count) {
     return compile_pso_draw_state_words(chip_id, false, pl, mrt_ext, link_ext, ext2, out_words,
                                         out_capacity_words, out_word_count);
+}
+
+NmEmitStatus nm_pm4_a740_compile_tess_pso_draw_state_for_chip(
+    uint32_t chip_id,
+    const NmRenderPipelinePayload *pl,
+    const NmRenderPipelineMrtExtPayload *mrt_ext,
+    const NmRenderPipelineLinkageExtPayload *link_ext,
+    const NmRenderPipelineExt2Payload *ext2,
+    const NmTessStages *tess,
+    uint32_t *out_words,
+    uint32_t out_capacity_words,
+    uint32_t *out_word_count) {
+    return compile_pso_draw_state_words(chip_id, false, pl, mrt_ext, link_ext, ext2, out_words,
+                                        out_capacity_words, out_word_count, tess);
 }
 
 NmEmitStatus nm_pm4_a740_compile_pso_draw_state_binning_for_chip(

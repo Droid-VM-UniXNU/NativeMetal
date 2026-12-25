@@ -211,6 +211,42 @@ NmEmitStatus nm_pm4_a740_compile_pso_draw_state_binning_for_chip(
     uint32_t out_capacity_words,
     uint32_t *out_word_count);
 
+/* The stages in front of the evaluation stage of a tessellation pipeline (NM_EXT2_FLAG_TESS). A patch is one vertex of the draw. */
+typedef struct NmTessProgram {
+    uint64_t va;
+    uint32_t instrlen;
+    uint32_t full_regs;
+    uint32_t half_regs;
+    uint32_t branchstack;
+    uint32_t flags;                 /* bit 0: early preamble */
+    uint32_t reserved;
+} NmTessProgram;
+typedef struct NmTessStages {
+    NmTessProgram vertex;
+    NmTessProgram control;
+    uint64_t base_va;               /* PC_TESS_BASE: factors, then parameters (NM_TESS_BUFFER_BYTES) */
+    uint32_t vertex_id_regid;       /* of the vertex stage */
+    uint32_t instance_id_regid;
+    uint32_t rel_patch_regid;       /* of the evaluation stage */
+    uint32_t tess_coord_regid;
+} NmTessStages;
+
+/* Sizes of the buffer the stages share; Gen8 has two draws in flight (Turnip TU_TESS). */
+#define NM_TESS_FACTOR_BYTES(chip_gen)  ((chip_gen) >= 8u ? 0x4040u : 0x2000u)
+#define NM_TESS_PARAM_BYTES(chip_gen)   ((chip_gen) >= 8u ? 0x40000u : 0x20000u)
+#define NM_TESS_PARAM_STRIDE            64u
+
+NmEmitStatus nm_pm4_a740_compile_tess_pso_draw_state_for_chip(
+    uint32_t chip_id,
+    const NmRenderPipelinePayload *pl,
+    const NmRenderPipelineMrtExtPayload *mrt_ext,
+    const NmRenderPipelineLinkageExtPayload *link_ext,
+    const NmRenderPipelineExt2Payload *ext2,
+    const NmTessStages *tess,
+    uint32_t *out_words,
+    uint32_t out_capacity_words,
+    uint32_t *out_word_count);
+
 /* Diagnostic counters for pre-VSC GMEM framebuffer-fetch guard telemetry (`nm04a` -> `nm04b`). */
 typedef struct NmPm4FbGuardStats {
     uint64_t gmem_kept;

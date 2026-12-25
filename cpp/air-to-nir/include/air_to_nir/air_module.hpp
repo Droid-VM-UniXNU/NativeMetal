@@ -241,7 +241,13 @@ enum class AirArgKind : uint8_t {
     ArgumentBuffer,
     VisibleFunctionTable,
     Imageblock,
+    PatchControlPoints,  // [[stage_in]] patch_control_point<T>: read through its MTL_CONTROL_POINT_FN
+    PatchInput,          // [[stage_in]] per-patch attribute
+    PositionInPatch,
+    PatchId,
 };
+
+enum class AirPatchType : uint8_t { None = 0, Triangle = 1, Quad = 2 };
 
 enum class AirInterpMode : uint8_t {
     Smooth = 0,
@@ -297,6 +303,10 @@ struct AirArgMeta {
     uint32_t struct_type_info_md_id = 0;
     uint32_t array_type_info_md_id = 0;
     std::vector<AirArgBufField> argbuf_fields;
+    // PatchControlPoints: the attribute index and Metal type of each member, and the function that loads them.
+    struct ControlPointAttr { uint32_t location = 0; std::string type_name; };
+    std::vector<ControlPointAttr> control_point_attrs;
+    uint32_t control_point_fn_val_id = UINT32_MAX;
 };
 
 enum class AirOutputKind : uint8_t {
@@ -349,6 +359,8 @@ struct AirEntryPointMeta {
     std::vector<AirArgMeta> inputs;
     uint32_t reqd_workgroup_size[3] = {0, 0, 0};
     uint32_t max_total_threads_per_threadgroup = 0;
+    AirPatchType patch_type = AirPatchType::None;  // a post-tessellation vertex function
+    uint32_t patch_control_points = 0;             // 0 = any number
 };
 
 struct AirModule {

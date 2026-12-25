@@ -11,6 +11,7 @@ namespace nm::air {
 struct MtlbFunctionEntry {
     std::string name;
     uint8_t type = 0; // 0=vertex, 1=fragment, 2=kernel, 3=unqual, 4=visible, 5=extern, 6=inter, 7=mesh, 8=obj
+    uint8_t tess = 0; // TESS tag of a post-tessellation vertex function: patch type (1=triangle, 2=quad) | control points << 2 (63 = any)
     uint16_t air_major = 0;
     uint16_t air_minor = 0;
     uint16_t lang_major = 0;

@@ -10281,6 +10281,38 @@ void test_nm04a_unaligned_gmem_preload_sds_and_no_reloc_tables(const char *rd_sd
             assert(st8 == NM_EMIT_ERR_UNSUPPORTED_FEATURE && n8 == 0u);
             std::printf("PASS: PSO draw state compiles per chip (A740/A750 legacy words, A830 refused)\n");
 #endif
+            // A tessellation pipeline: `vs_*` is the evaluation stage, the two stages in front of it come with the stages.
+            NmRenderPipelineExt2Payload tess_ext{};
+            tess_ext.clip_dist_03_loc = tess_ext.clip_dist_47_loc = 255u;
+            tess_ext.ext2_flags = NM_EXT2_FLAG_TESS | NM_EXT2_FLAG_TESS_CCW | (3u << NM_EXT2_FLAG_TESS_SPACING_SHIFT);
+            tess_ext.reserved1 = 4u | 8u << 16u;
+            NmTessStages stages{};
+            stages.vertex = {0x181020000ULL, 1u, 2u, 0u, 0u, 1u, 0u};
+            stages.control = {0x181020400ULL, 9u, 5u, 0u, 1u, 1u, 0u};
+            stages.base_va = 0x182000000ULL;
+            stages.vertex_id_regid = 3u;
+            stages.instance_id_regid = 4u;
+            stages.rel_patch_regid = 1u;
+            stages.tess_coord_regid = 2u;
+            const auto check_tess = [&](uint32_t chip, uint32_t tess_base, uint32_t ds_param) {
+                uint32_t w[512]{}, n = 0u;
+                assert(nm_pm4_a740_compile_tess_pso_draw_state_for_chip(chip, &pso, nullptr, nullptr, &tess_ext, &stages, w, 512u, &n) == NM_EMIT_OK);
+                const auto one = [&](uint32_t reg) { const auto v = reg_writes(w, n, reg); assert(v.size() == 1u); return v[0]; };
+                assert(one(REG_A6XX_SP_VS_BASE) == 0x81020000u && one(REG_A6XX_SP_HS_BASE) == 0x81020400u && one(REG_A6XX_SP_DS_BASE) == 0x81000000u);
+                assert(one(REG_A6XX_SP_VS_INSTR_SIZE) == 1u && one(REG_A6XX_SP_HS_INSTR_SIZE) == 9u && one(REG_A6XX_SP_DS_INSTR_SIZE) == pso.vs_instrlen);
+                assert(reg_writes(w, n, A6XX_SP_VS_OUTPUT_REG(0, .dword = 0u).reg).empty());
+                assert(reg_writes(w, n, A6XX_SP_DS_OUTPUT_REG(0, .dword = 0u).reg).size() == 1u);
+                assert(one(REG_A6XX_VFD_CNTL_1) == A6XX_VFD_CNTL_1(.regid4vtx = 3u, .regid4inst = 4u, .regid4primid = 2u, .regid4viewid = 0xFCu).value);
+                assert(one(REG_A6XX_VFD_CNTL_2) == (1u | 0u << 8u) && one(tess_base) == 0x82000000u && one(tess_base + 1u) == 1u);
+                assert((one(ds_param) & 3u) == TESS_FRACTIONAL_EVEN);
+                assert(nm_pm4_a740_compile_pso_draw_state_for_chip(chip, &pso, nullptr, nullptr, &tess_ext, w, 512u, &n) == NM_EMIT_ERR_UNSUPPORTED_FEATURE);
+                assert(nm_pm4_a740_compile_tess_pso_draw_state_for_chip(chip, &pso, nullptr, nullptr, nullptr, &stages, w, 512u, &n) == NM_EMIT_ERR_UNSUPPORTED_FEATURE);
+            };
+            check_tess(NM_ADRENO750_CHIP_ID, REG_A7XX_PC_TESS_BASE, PC_DS_PARAM(A7XX).reg);
+#if NM_PM4_ENABLE_A8XX
+            check_tess(NM_ADRENO830_CHIP_ID, REG_A8XX_PC_TESS_BASE, PC_DS_PARAM(A8XX).reg);
+#endif
+            std::printf("PASS: tessellation pipeline state (fixed stages, evaluation stage outputs, factor buffer)\n");
             // The chip set the device-open check reads (nm_pm4_a740_supports_chip) is the one the
             // emit entry points accept.
             assert(nm_pm4_a740_supports_chip(NM_ADRENO740_CHIP_ID) == 1u);

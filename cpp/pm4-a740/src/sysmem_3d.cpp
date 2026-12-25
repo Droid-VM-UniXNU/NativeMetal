@@ -430,10 +430,27 @@ enum pc_di_primtype map_prim_type(uint32_t pt, bool &valid) {
             return DI_PT_LINELOOP;
         case NM_PRIM_TRIANGLE_FAN:
             return DI_PT_TRIFAN;
+        case NM_PRIM_TRIANGLE_PATCH:
+        case NM_PRIM_QUAD_PATCH:
+            return DI_PT_PATCHES1;
         default:
             valid = false;
             return DI_PT_NONE;
     }
+}
+
+bool is_patch_prim(uint32_t pt) {
+    return pt == NM_PRIM_TRIANGLE_PATCH || pt == NM_PRIM_QUAD_PATCH;
+}
+
+// How many patches one pass over the shared buffer may hold (Turnip tu6_draw_common, CP_SET_SUBDRAW_SIZE).
+template <chip CHIP>
+NmEmitStatus emit_subdraw_size(IbWriter &writer, uint32_t prim_type) {
+    constexpr uint32_t gen = CHIP >= A8XX ? 8u : 7u;
+    const uint32_t factor_stride = prim_type == NM_PRIM_QUAD_PATCH ? 28u : 20u;
+    uint32_t patches = std::min(NM_TESS_FACTOR_BYTES(gen) / factor_stride, NM_TESS_PARAM_BYTES(gen) / NM_TESS_PARAM_STRIDE);
+    if (CHIP >= A8XX) patches /= 2u;
+    return writer.emit_pkt7(CP_SET_SUBDRAW_SIZE, &patches, 1);
 }
 
 enum adreno_compare_func map_compare_func(uint32_t f) {
@@ -2331,7 +2348,16 @@ static NmEmitStatus emit_render_pipeline_state_impl_for(IbWriter &writer, const 
                                              const NmRenderPipelineExt2Payload *ext2,
                                              bool emit_immutable,
                                              bool emit_dynamic,
-                                             bool binning_only = false) {
+                                             bool binning_only,
+                                             const NmTessStages *tess) {
+    // Tessellation: `pl.vs_*` is the evaluation stage, and the fixed stages before it exist only in the prebuilt state.
+    const bool has_tess = ext2 && (ext2->ext2_flags & NM_EXT2_FLAG_TESS) != 0u;
+    if (emit_immutable && has_tess != (tess != nullptr)) return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
+    if (has_tess && binning_only) return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
+    if (tess && ((tess->vertex.va | tess->control.va) & 0x7Fu || !tess->vertex.va || !tess->control.va || !tess->base_va ||
+                 (tess->base_va & 0x3Fu))) {
+        return NM_EMIT_ERR_INVALID_ALIGNMENT;
+    }
     // A740 SP_{VS,PS}_BASE requires 128-byte (icache block) alignment (`tu_shader.cc:1892`, #199.4).
     if (pl.vs_va == 0 || (pl.vs_va & 0x7Fu) != 0 || pl.fs_va == 0 || (pl.fs_va & 0x7Fu) != 0) {
         return NM_EMIT_ERR_INVALID_ALIGNMENT;
@@ -2594,13 +2620,15 @@ static NmEmitStatus emit_render_pipeline_state_impl_for(IbWriter &writer, const 
     );
 
     // ---- Vertex Shader (SP_VS_*) ----
+    const NmTessProgram vs_prog = tess ? tess->vertex
+        : NmTessProgram{pl.vs_va, pl.vs_instrlen, pl.vs_full_regs, pl.vs_half_regs, pl.vs_branchstack, pl.vs_flags, 0u};
     const auto vs_cntl0 = A6XX_SP_VS_CNTL_0(
         .threadmode = MULTI,
-        .halfregfootprint = pl.vs_half_regs,
-        .fullregfootprint = pl.vs_full_regs,
-        .branchstack = pl.vs_branchstack,
+        .halfregfootprint = vs_prog.half_regs,
+        .fullregfootprint = vs_prog.full_regs,
+        .branchstack = vs_prog.branchstack,
         .mergedregs = true,
-        .earlypreamble = (pl.vs_flags & 1u) != 0,
+        .earlypreamble = (vs_prog.flags & 1u) != 0,
     );
     const auto vs_cfg = A6XX_SP_VS_CONFIG(
         .bindless_tex = true,
@@ -2613,24 +2641,30 @@ static NmEmitStatus emit_render_pipeline_state_impl_for(IbWriter &writer, const 
     // ir3_compiler_nir.c:6229-6236 (#240.3): enforce 4-vec4 alignment and VS constlen >= 8, FS constlen >= 4.
     const uint32_t aligned_vs_cl = (pl.vs_constlen_vec4s + 3u) & ~3u;
     const uint32_t eff_vs_constlen = (aligned_vs_cl < 8u) ? 8u : aligned_vs_cl;
-    const auto vs_ccfg = SP_VS_CONST_CONFIG(CHIP, .constlen = eff_vs_constlen, .enabled = true);
-    const auto vs_isz = A6XX_SP_VS_INSTR_SIZE(.sp_vs_instr_size = pl.vs_instrlen ? pl.vs_instrlen : 1u);
+    const uint32_t tess_vs_constlen = has_tess ? std::max((ext2->reserved1 & 0xFFFFu) + 3u, 8u) & ~3u : 0u;
+    const uint32_t tess_hs_constlen = has_tess ? std::max((ext2->reserved1 >> 16) + 3u, 8u) & ~3u : 0u;
+    const auto vs_ccfg = SP_VS_CONST_CONFIG(CHIP, .constlen = has_tess ? tess_vs_constlen : eff_vs_constlen, .enabled = true);
+    const auto vs_isz = A6XX_SP_VS_INSTR_SIZE(.sp_vs_instr_size = vs_prog.instrlen ? vs_prog.instrlen : 1u);
     const auto vs_pc = A6XX_SP_VS_PROGRAM_COUNTER_OFFSET(.sp_vs_program_counter_offset = 0);
-    const auto vs_base = pack_A6XX_SP_VS_BASE({.qword = pl.vs_va});
+    const auto vs_base = pack_A6XX_SP_VS_BASE({.qword = vs_prog.va});
     const auto vs_out_cntl = A6XX_SP_VS_OUTPUT_CNTL(.out = pl.vs_out_count ? pl.vs_out_count : 1u);
     const uint64_t vs_pvt_va = ext2 ? ext2->vs_pvtmem_va : 0ULL;
     const uint32_t vs_pvt_item = ext2 ? ext2->vs_pvtmem_size_per_item : 0u;
     const uint32_t vs_pvt_sp = ext2 ? ext2->vs_pvtmem_total_size : 0u;
     const bool vs_pvt_wave = ext2 && ((ext2->ext2_flags & NM_EXT2_FLAG_VS_PVT_PER_WAVE) != 0u);
-    const auto vs_pvt_param = A6XX_SP_VS_PVT_MEM_PARAM(.memsizeperitem = vs_pvt_item, .hwstacksizeperthread = 0);
-    const auto vs_pvt_base = pack_A6XX_SP_VS_PVT_MEM_BASE({.qword = vs_pvt_va});
-    const auto vs_pvt_size = A6XX_SP_VS_PVT_MEM_SIZE(.totalpvtmemsize = vs_pvt_sp, .perwavememlayout = vs_pvt_wave);
-    const auto vs_pvt_off = A6XX_SP_VS_PVT_MEM_STACK_OFFSET(.offset = vs_pvt_sp);
+    const auto vs_pvt_param = A6XX_SP_VS_PVT_MEM_PARAM(.memsizeperitem = tess ? 0u : vs_pvt_item, .hwstacksizeperthread = 0);
+    const auto vs_pvt_base = pack_A6XX_SP_VS_PVT_MEM_BASE({.qword = tess ? 0ULL : vs_pvt_va});
+    const auto vs_pvt_size = A6XX_SP_VS_PVT_MEM_SIZE(.totalpvtmemsize = tess ? 0u : vs_pvt_sp, .perwavememlayout = !tess && vs_pvt_wave);
+    const auto vs_pvt_off = A6XX_SP_VS_PVT_MEM_STACK_OFFSET(.offset = tess ? 0u : vs_pvt_sp);
 
-    // Disable unused HS/DS/GS stages cleanly (SP_{HS,DS,GS}_CONST_CONFIG & SP_{VS,PS}_VGS_CNTL
+    // Disable unused HS/DS/GS stages (HS and DS: without tessellation) cleanly (SP_{HS,DS,GS}_CONST_CONFIG & SP_{VS,PS}_VGS_CNTL
     // are initialized to 0 once per IB1 segment in ensure_a740_3d_static_init()).
-    const auto hs_cfg = A6XX_SP_HS_CONFIG(.enabled = false);
-    const auto ds_cfg = A6XX_SP_DS_CONFIG(.enabled = false);
+    const auto hs_cfg = A6XX_SP_HS_CONFIG(
+        .bindless_tex = has_tess, .bindless_samp = has_tess, .bindless_uav = has_tess, .bindless_ubo = has_tess,
+        .enabled = has_tess);
+    const auto ds_cfg = A6XX_SP_DS_CONFIG(
+        .bindless_tex = has_tess, .bindless_samp = has_tess, .bindless_uav = has_tess, .bindless_ubo = has_tess,
+        .enabled = has_tess);
     const auto gs_cfg = A6XX_SP_GS_CONFIG(.enabled = false);
 
     // ---- Fragment Shader (SP_PS_*) ----
@@ -2891,11 +2925,11 @@ static NmEmitStatus emit_render_pipeline_state_impl_for(IbWriter &writer, const 
 
     const auto pc_vs = PC_VS_CNTL(
         CHIP,
-        .stride_in_vpc = vpc_stride,
-        .psize = has_psize,
-        .layer = (layer_loc != 255u),
-        .view = (viewport_loc != 255u),
-        .clip_mask = clip_mask,
+        .stride_in_vpc = tess ? 0u : vpc_stride,
+        .psize = !tess && has_psize,
+        .layer = !tess && (layer_loc != 255u),
+        .view = !tess && (viewport_loc != 255u),
+        .clip_mask = tess ? 0u : clip_mask,
     );
     const auto pc_rast = PC_DGEN_RAST_CNTL(CHIP, .mode = poly_mode);
     // A8XX adds a GRAS copy of the polygon mode (Turnip tu6_emit_rast<A8XX>).
@@ -2909,13 +2943,16 @@ static NmEmitStatus emit_render_pipeline_state_impl_for(IbWriter &writer, const 
     const auto pc_vs_in0 = NM_A8XX_ONLY(CHIP, PC_VS_INPUT_CNTL, .instr_cnt = 0u,
                                         .sideband_cnt = a8xx_vs_sideband_cnt(pl));
     const auto vfd1 = A6XX_VFD_CNTL_1(
-        .regid4vtx = pl.vfd_vertex_regid,
-        .regid4inst = pl.vfd_instance_regid,
-        .regid4primid = 0xFC,
+        .regid4vtx = tess ? tess->vertex_id_regid : pl.vfd_vertex_regid,
+        .regid4inst = tess ? tess->instance_id_regid : pl.vfd_instance_regid,
+        .regid4primid = tess ? 2u : 0xFCu,  // r0.x, r0.y, r0.z: header, relative patch, primitive (ir3's chained stages)
         .regid4viewid = 0xFC,
     );
-    const auto vfd2 = A6XX_VFD_CNTL_2(.regid_hsrelpatchid = 0xFC, .regid_invocationid = 0xFC);
-    const auto vfd3 = A6XX_VFD_CNTL_3(.regid_dsprimid = 0xFC, .regid_dsrelpatchid = 0xFC, .regid_tessx = 0xFC, .regid_tessy = 0xFC);
+    const auto vfd2 = A6XX_VFD_CNTL_2(.regid_hsrelpatchid = tess ? 1u : 0xFCu, .regid_invocationid = tess ? 0u : 0xFCu);
+    const auto vfd3 = A6XX_VFD_CNTL_3(
+        .regid_dsprimid = 0xFC, .regid_dsrelpatchid = tess ? tess->rel_patch_regid : 0xFCu,
+        .regid_tessx = tess ? tess->tess_coord_regid : 0xFCu,
+        .regid_tessy = (tess && tess->tess_coord_regid != 0xFCu) ? tess->tess_coord_regid + 1u : 0xFCu);
     const auto vfd4 = A6XX_VFD_CNTL_4(.regid_dsviewid = 0xFC);
     const auto vfd5 = A6XX_VFD_CNTL_5(.regid_gsheader = 0xFC, .regid_gsviewid = 0xFC);
     const auto vfd6 = A6XX_VFD_CNTL_6(.primid4psen = (primid_loc != 255u));
@@ -2995,8 +3032,8 @@ static NmEmitStatus emit_render_pipeline_state_impl_for(IbWriter &writer, const 
         .sample_mask = 0xFFFFu,
     );
 
-    const auto hs_ccfg = SP_HS_CONST_CONFIG(CHIP, .dword = 0u);
-    const auto ds_ccfg = SP_DS_CONST_CONFIG(CHIP, .dword = 0u);
+    const auto hs_ccfg = SP_HS_CONST_CONFIG(CHIP, .constlen = tess_hs_constlen, .enabled = has_tess);
+    const auto ds_ccfg = SP_DS_CONST_CONFIG(CHIP, .constlen = has_tess ? eff_vs_constlen : 0u, .enabled = has_tess);
     const auto gs_ccfg = SP_GS_CONST_CONFIG(CHIP, .dword = 0u);
     const auto vs_vgs = SP_VS_VGS_CNTL(CHIP, .dword = 0u);
     const auto ps_vgs = SP_PS_VGS_CNTL(CHIP, .dword = 0u);
@@ -3125,8 +3162,89 @@ static NmEmitStatus emit_render_pipeline_state_impl_for(IbWriter &writer, const 
             );
             vpc_crb[vpc_crb_n++] = {sp_mrt.reg, static_cast<uint32_t>(sp_mrt.value)};
         }
+        if (tess) {
+            // The evaluation stage is the last one before the rasterizer: its outputs go through its own copies.
+            for (size_t i = 0; i < vpc_crb_n; ++i) {
+                for (uint32_t r = 0; r < 16u; ++r) {
+                    if (vpc_crb[i].first == A6XX_SP_VS_OUTPUT_REG(r, .dword = 0u).reg) vpc_crb[i].first = A6XX_SP_DS_OUTPUT_REG(r, .dword = 0u).reg;
+                }
+                for (uint32_t r = 0; r < 8u; ++r) {
+                    if (vpc_crb[i].first == A6XX_SP_VS_VPC_DEST_REG(r, .dword = 0u).reg) vpc_crb[i].first = A6XX_SP_DS_VPC_DEST_REG(r, .dword = 0u).reg;
+                }
+            }
+        }
         st = writer.emit_context_reg_bunch(vpc_crb, vpc_crb_n);
         if (st != NM_EMIT_OK) return st;
+        if (tess) {
+            const NmTessProgram &hs = tess->control;
+            const auto hs_base = pack_A6XX_SP_HS_BASE({.qword = hs.va});
+            const auto hs_pvt_base = pack_A6XX_SP_HS_PVT_MEM_BASE({.qword = 0ULL});
+            const auto ds_base = pack_A6XX_SP_DS_BASE({.qword = pl.vs_va});
+            const auto ds_pvt_base = pack_A6XX_SP_DS_PVT_MEM_BASE({.qword = vs_pvt_va});
+            const auto lo = [](uint64_t v) { return static_cast<uint32_t>(v & 0xFFFFFFFFu); };
+            const auto hi = [](uint64_t v) { return static_cast<uint32_t>(v >> 32); };
+            std::pair<uint32_t, uint32_t> crb[40];
+            size_t n = 0;
+            const auto add = [&](const struct fd_reg_pair &r) { crb[n++] = {r.reg, static_cast<uint32_t>(r.value)}; };
+            const auto add64 = [&](const struct fd_reg_pair &r) {
+                crb[n++] = {r.reg, lo(r.value)};
+                crb[n++] = {r.reg + 1, hi(r.value)};
+            };
+            add(A6XX_SP_HS_CNTL_0(.halfregfootprint = hs.half_regs, .fullregfootprint = hs.full_regs,
+                                  .branchstack = hs.branchstack, .earlypreamble = (hs.flags & 1u) != 0));
+            add(A6XX_SP_HS_INSTR_SIZE(.dword = hs.instrlen ? hs.instrlen : 1u));
+            add(A6XX_SP_HS_PROGRAM_COUNTER_OFFSET(.dword = 0));
+            add64(hs_base);
+            add(A6XX_SP_HS_PVT_MEM_PARAM(.memsizeperitem = 0));
+            add64(hs_pvt_base);
+            add(A6XX_SP_HS_PVT_MEM_SIZE(.totalpvtmemsize = 0));
+            add(A6XX_SP_HS_PVT_MEM_STACK_OFFSET(.offset = 0));
+            add(SP_HS_VGS_CNTL(CHIP, .dword = 0u));
+            add(A6XX_SP_DS_CNTL_0(.halfregfootprint = pl.vs_half_regs, .fullregfootprint = pl.vs_full_regs,
+                                  .branchstack = pl.vs_branchstack, .earlypreamble = (pl.vs_flags & 1u) != 0));
+            add(A6XX_SP_DS_INSTR_SIZE(.dword = pl.vs_instrlen ? pl.vs_instrlen : 1u));
+            add(A6XX_SP_DS_PROGRAM_COUNTER_OFFSET(.dword = 0));
+            add64(ds_base);
+            add(A6XX_SP_DS_PVT_MEM_PARAM(.memsizeperitem = vs_pvt_item));
+            add64(ds_pvt_base);
+            add(A6XX_SP_DS_PVT_MEM_SIZE(.totalpvtmemsize = vs_pvt_sp, .perwavememlayout = vs_pvt_wave));
+            add(A6XX_SP_DS_PVT_MEM_STACK_OFFSET(.offset = vs_pvt_sp));
+            add(SP_DS_VGS_CNTL(CHIP, .dword = 0u));
+            add(A6XX_SP_DS_OUTPUT_CNTL(.out = pl.vs_out_count ? pl.vs_out_count : 1u));
+            add(VPC_DS_CNTL(CHIP, .stride_in_vpc = vpc_stride, .positionloc = pl.pos_loc, .psizeloc = pl.psize_loc, .extrapos = 0));
+            add(VPC_DS_CLIP_CULL_CNTL(CHIP, .clip_mask = clip_mask, .clip_dist_03_loc = clip0_loc, .clip_dist_47_loc = clip1_loc));
+            add(GRAS_CL_DS_CLIP_CULL_DISTANCE(CHIP, .clip_mask = clip_mask, .cull_mask = 0u));
+            add(VPC_DS_SIV_CNTL(CHIP, .layerloc = layer_loc, .viewloc = viewport_loc, .shadingrateloc = 255));
+            if constexpr (CHIP <= A7XX) {
+                add(VPC_DS_CLIP_CULL_CNTL_V2(CHIP, .clip_mask = clip_mask, .clip_dist_03_loc = clip0_loc, .clip_dist_47_loc = clip1_loc));
+                add(VPC_DS_SIV_CNTL_V2(CHIP, .layerloc = layer_loc, .viewloc = viewport_loc, .shadingrateloc = 255));
+            }
+            add(GRAS_SU_DS_SIV_CNTL(CHIP, .writes_layer = (layer_loc != 255u), .writes_view = (viewport_loc != 255u)));
+            add(PC_HS_CNTL(CHIP, .primitive_id = true));
+            add(PC_DS_CNTL(CHIP, .stride_in_vpc = vpc_stride, .psize = has_psize, .layer = (layer_loc != 255u),
+                           .view = (viewport_loc != 255u), .clip_mask = clip_mask));
+            st = writer.emit_context_reg_bunch(crb, n);
+            if (st != NM_EMIT_OK) return st;
+
+            // One control point of 16 bytes in, one invocation: 64 patches a wave (Turnip tu6_emit_patch_control_points).
+            const uint32_t flags = ext2->ext2_flags;
+            const struct fd_reg_pair regs[] = {
+                PC_HS_PARAM_0(CHIP, .dword = 1u),
+                PC_HS_PARAM_1(CHIP, .size = 1u),
+                A6XX_SP_HS_CNTL_1(.dword = 64u * 16u / 256u),
+                PC_DS_PARAM(CHIP,
+                            .spacing = static_cast<enum a6xx_tess_spacing>((flags & NM_EXT2_FLAG_TESS_SPACING_MASK) >>
+                                                                           NM_EXT2_FLAG_TESS_SPACING_SHIFT),
+                            .output = (flags & NM_EXT2_FLAG_TESS_CCW) ? TESS_CCW_TRIS : TESS_CW_TRIS),
+            };
+            for (const auto &r : regs) {
+                st = writer.emit_reg32(r);
+                if (st != NM_EMIT_OK) return st;
+            }
+            const uint32_t base_words[2] = {lo(tess->base_va), hi(tess->base_va)};
+            st = writer.emit_pkt4(CHIP >= A8XX ? REG_A8XX_PC_TESS_BASE : REG_A7XX_PC_TESS_BASE, base_words, 2);
+            if (st != NM_EMIT_OK) return st;
+        }
 
         // 5a. Immutable PKT4 pipeline registers (100% disjoint from all non-PSO dynamic writers).
         const struct fd_reg_pair pipe_pkt4_imm[] = {
@@ -3359,8 +3477,9 @@ NmEmitStatus emit_render_pipeline_state_impl(IbWriter &writer, const NmRenderPip
                                              const NmRenderPipelineExt2Payload *ext2,
                                              bool emit_immutable,
                                              bool emit_dynamic,
-                                             bool binning_only = false) {
-    return NM_CHIP_DISPATCH(writer, emit_render_pipeline_state_impl_for, writer, pl, mrt_ext, link_ext, ext2, emit_immutable, emit_dynamic, binning_only);
+                                             bool binning_only = false,
+                                             const NmTessStages *tess = nullptr) {
+    return NM_CHIP_DISPATCH(writer, emit_render_pipeline_state_impl_for, writer, pl, mrt_ext, link_ext, ext2, emit_immutable, emit_dynamic, binning_only, tess);
 }
 
 } // namespace
@@ -3376,8 +3495,9 @@ NmEmitStatus emit_render_pipeline_state_immutable(
     IbWriter &writer, const NmRenderPipelinePayload &pl,
     const NmRenderPipelineMrtExtPayload *mrt_ext,
     const NmRenderPipelineLinkageExtPayload *link_ext,
-    const NmRenderPipelineExt2Payload *ext2) {
-    return emit_render_pipeline_state_impl(writer, pl, mrt_ext, link_ext, ext2, true, false);
+    const NmRenderPipelineExt2Payload *ext2,
+    const NmTessStages *tess) {
+    return emit_render_pipeline_state_impl(writer, pl, mrt_ext, link_ext, ext2, true, false, false, tess);
 }
 
 NmEmitStatus emit_render_pipeline_state_dynamic(
@@ -5065,6 +5185,8 @@ NmEmitStatus emit_graphics_constants(IbWriter &writer, uint32_t stage, uint32_t 
     if (stage == 0) {
         blk = SB6_VS_SHADER;
         pkt_op = CP_LOAD_STATE6_GEOM;
+    } else if (stage == 2) {
+        blk = SB6_DS_SHADER;
     } else if (stage == 4) {
         blk = SB6_FS_SHADER;
         pkt_op = CP_LOAD_STATE6_FRAG;
@@ -5211,6 +5333,8 @@ NmEmitStatus emit_shader_ubo_state(IbWriter &writer, uint32_t stage, uint32_t ub
     if (stage == 0) {
         blk = SB6_VS_SHADER;
         pkt_op = CP_LOAD_STATE6_GEOM;
+    } else if (stage == 2) {
+        blk = SB6_DS_SHADER;
     } else if (stage == 4) {
         blk = SB6_FS_SHADER;
         pkt_op = CP_LOAD_STATE6_FRAG;
@@ -5365,10 +5489,16 @@ static NmEmitStatus emit_draw_primitives_for(IbWriter &writer, uint32_t prim_typ
         if (st != NM_EMIT_OK) return st;
     }
 
+    if (is_patch_prim(prim_type)) {
+        st = emit_subdraw_size<CHIP>(writer, prim_type);
+        if (st != NM_EMIT_OK) return st;
+    }
     const auto d0 = CP_DRAW_INDX_OFFSET_0(
         .prim_type = pt,
         .source_select = DI_SRC_SEL_AUTO_INDEX,
         .vis_cull = USE_VISIBILITY,
+        .patch_type = prim_type == NM_PRIM_QUAD_PATCH ? TESS_QUADS : TESS_TRIANGLES,
+        .tess_enable = is_patch_prim(prim_type),
     );
     const uint32_t pkt[3] = {
         static_cast<uint32_t>(d0.value),
@@ -5523,7 +5653,15 @@ static NmEmitStatus emit_draw_primitives_indirect_for(IbWriter &writer, uint32_t
     const uint32_t w0 =
         A6XX_CP_DRAW_INDIRECT_MULTI_0_PRIM_TYPE(pt) |
         A6XX_CP_DRAW_INDIRECT_MULTI_0_SOURCE_SELECT(DI_SRC_SEL_AUTO_INDEX) |
-        A6XX_CP_DRAW_INDIRECT_MULTI_0_VIS_CULL(USE_VISIBILITY);
+        A6XX_CP_DRAW_INDIRECT_MULTI_0_VIS_CULL(USE_VISIBILITY) |
+        (is_patch_prim(prim_type) ? (A6XX_CP_DRAW_INDIRECT_MULTI_0_TESS_ENABLE |
+                                     A6XX_CP_DRAW_INDIRECT_MULTI_0_PATCH_TYPE(prim_type == NM_PRIM_QUAD_PATCH ? TESS_QUADS
+                                                                                                                : TESS_TRIANGLES))
+                                  : 0u);
+    if (is_patch_prim(prim_type)) {
+        st = emit_subdraw_size<CHIP>(writer, prim_type);
+        if (st != NM_EMIT_OK) return st;
+    }
     const uint32_t w1 =
         A6XX_CP_DRAW_INDIRECT_MULTI_1_OPCODE(INDIRECT_OP_NORMAL) |
         A6XX_CP_DRAW_INDIRECT_MULTI_1_DST_OFF(vs_dp_dst_off);

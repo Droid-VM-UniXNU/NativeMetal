@@ -11793,6 +11793,9 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
 
     const bool want_binning = (entry.stage == AirStage::Vertex && opts.binning_pass);
     struct ir3_shader_key key{};
+    if (entry.patch_type != AirPatchType::None) {
+        key.tessellation = entry.patch_type == AirPatchType::Quad ? IR3_TESS_QUADS : IR3_TESS_TRIANGLES;
+    }
     struct ir3_shader_variant *v =
         ir3_shader_get_variant(shader, &key, want_binning, opts.capture_disasm, nullptr, nullptr);
     if (!v || !v->bin || v->info.size == 0 || v->info.sizedwords == 0) {
@@ -12973,8 +12976,9 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
             refl.cs_num_workgroups_constid = dp_base + IR3_DP_CS(num_work_groups_x);
         }
     } else if (entry.stage == AirStage::Vertex) {
-        refl.vs_vertex_id_regid = ir3_find_sysval_regid(v, SYSTEM_VALUE_VERTEX_ID);
-        refl.vs_instance_id_regid = ir3_find_sysval_regid(v, SYSTEM_VALUE_INSTANCE_ID);
+        const bool eval = entry.patch_type != AirPatchType::None;
+        refl.vs_vertex_id_regid = ir3_find_sysval_regid(v, eval ? SYSTEM_VALUE_REL_PATCH_ID_IR3 : SYSTEM_VALUE_VERTEX_ID);
+        refl.vs_instance_id_regid = ir3_find_sysval_regid(v, eval ? SYSTEM_VALUE_TESS_COORD : SYSTEM_VALUE_INSTANCE_ID);
         // Skip zero-initialized output holes (slot==0 == VARYING_SLOT_POS, regid==0xFC)
         // that ir3 `lower_binning` can leave if a non-position output preceded position.
         auto find_valid_output_regid = [&](gl_varying_slot slot) -> uint32_t {
@@ -13264,5 +13268,9 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
     return res;
 #endif
 }
+
+#ifdef NM_AIR_HAS_MESA
+#include "tess_stages.inc"
+#endif
 
 } // namespace nm::air

@@ -103,6 +103,9 @@ pub enum PrimitiveType {
     TriangleStrip = 4,
     LineLoop = 5,
     TriangleFan = 6,
+    /// One patch per vertex, for a tessellation pipeline.
+    TrianglePatch = 7,
+    QuadPatch = 8,
 }
 
 #[repr(u32)]

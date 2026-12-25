@@ -371,6 +371,8 @@ bool parse_mtlb(const uint8_t *data, size_t size, bool verify_sha256,
                 if (tlen != 1) { err = "invalid TYPE tag length"; return false; }
                 fn.type = val[0];
                 has_type = true;
+            } else if (tag == tag4('T', 'E', 'S', 'S')) {
+                if (tlen == 1) fn.tess = val[0];
             } else if (tag == tag4('H', 'A', 'S', 'H')) {
                 if (tlen != 32) { err = "invalid HASH tag length"; return false; }
                 std::memcpy(fn.sha256, val, 32);

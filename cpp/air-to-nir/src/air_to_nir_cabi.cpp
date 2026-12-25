@@ -797,6 +797,8 @@ NmAirStatus nm_air_metallib_list_functions(const uint8_t *metallib_bytes,
         arr[i].name = str_dst;
         str_dst += f.name.size() + 1u;
         arr[i].stage = f.type;
+        arr[i].patch_type = f.tess & 3u;
+        arr[i].patch_control_points = (f.tess >> 2) == 63u ? -1 : int32_t(f.tess >> 2);
         arr[i].air_major = f.air_major;
         arr[i].air_minor = f.air_minor;
         arr[i].lang_major = f.lang_major;
@@ -2124,6 +2126,7 @@ NmAirStatus nm_air_compile(NmAirCompiler *compiler,
                : ((req->flags & NM_AIR_FLAG_RASTER_SAMPLES_2) ? 2u : 1u));
     for (int i = 0; i < 3; ++i) lopts.local_size_override[i] = req->local_size_override[i];
     lopts.global_addr_buffer_mask = req->global_addr_buffer_mask;
+    lopts.tess = req->tess;
     if (req->ubo_spec_count > NM_AIR_MAX_UBO_DIV_SPECS) {
         out_shader->error_detail_utf8 = dup_string("ubo_spec_count exceeds NM_AIR_MAX_UBO_DIV_SPECS");
         return NM_AIR_ERR_INVALID_ARGUMENT;
@@ -2739,6 +2742,39 @@ NmAirStatus nm_air_compile(NmAirCompiler *compiler,
     }
 
     return NM_AIR_OK;
+}
+
+NmAirStatus nm_air_compile_tess_stages(NmAirCompiler *compiler, const NmAirTessRequest *tess, uint32_t quad, uint32_t capture_disasm,
+                                       NmAirCompiledShader *out_vertex, NmAirCompiledShader *out_control) {
+    if (!compiler || !tess || !out_vertex || !out_control) return NM_AIR_ERR_INVALID_ARGUMENT;
+    std::memset(out_vertex, 0, sizeof(*out_vertex));
+    std::memset(out_control, 0, sizeof(*out_control));
+#ifdef NM_AIR_HAS_MESA
+    for (const bool control : {false, true}) {
+        NmAirCompiledShader *out = control ? out_control : out_vertex;
+        nm::air::LoweringResult res = nm::air::compile_tess_stage(compiler->ir3_gfx ? compiler->ir3_gfx : compiler->ir3,
+                                                                  compiler->chip_id, *tess, quad != 0, control, capture_disasm != 0);
+        if (res.status == NM_AIR_OK) {
+            out->ir3_bytes = static_cast<uint8_t *>(std::malloc(res.ir3_bytes.size()));
+            if (!out->ir3_bytes) res.status = NM_AIR_ERR_OUT_OF_MEMORY;
+        }
+        if (res.status != NM_AIR_OK) {
+            nm_air_shader_free(out_vertex);
+            nm_air_shader_free(out_control);
+            out->error_detail_utf8 = dup_string(res.error_detail);
+            return res.status;
+        }
+        std::memcpy(out->ir3_bytes, res.ir3_bytes.data(), res.ir3_bytes.size());
+        out->ir3_byte_count = res.ir3_bytes.size();
+        out->reflection = res.reflection;
+        out->disasm_utf8 = dup_string(res.disasm_text, &out->disasm_bytes);
+    }
+    return NM_AIR_OK;
+#else
+    (void)quad;
+    (void)capture_disasm;
+    return NM_AIR_ERR_BACKEND_UNAVAILABLE;
+#endif
 }
 
 NmAirStatus nm_air_shader_clone(const NmAirCompiledShader *src,

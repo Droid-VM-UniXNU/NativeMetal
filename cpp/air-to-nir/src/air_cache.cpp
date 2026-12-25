@@ -583,6 +583,15 @@ NmAirStatus nm_air_cache_compute_key(uint32_t chip_id,
     put_u32(buf, req->flags & kSemanticCompileFlagsMask);
     for (int i = 0; i < 3; ++i) put_u32(buf, req->local_size_override[i]);
     put_u32(buf, req->global_addr_buffer_mask);
+    if (const NmAirTessRequest *t = req->tess) {  // nothing is added for other functions: their keys stay the same
+        put_u32(buf, 0x53534554u);
+        for (uint32_t v : {t->partition, t->ccw, t->cp_index_type, t->factor_step, t->factor_scale, t->max_factor,
+                           t->control_points, t->attr_count}) put_u32(buf, v);
+        for (uint32_t a = 0; a < t->attr_count && a < NM_AIR_TESS_MAX_ATTRS; ++a) {
+            const NmAirPatchAttr &p = t->attrs[a];
+            for (uint32_t v : {p.location, p.buffer_index, p.offset, p.format, p.stride, p.step, p.step_rate}) put_u32(buf, v);
+        }
+    }
     if (req->ubo_spec_count > NM_AIR_MAX_UBO_DIV_SPECS) {
         return NM_AIR_ERR_INVALID_ARGUMENT;
     }

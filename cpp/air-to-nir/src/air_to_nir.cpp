@@ -15,6 +15,10 @@
 #include <unordered_set>
 #include <vector>
 
+#ifdef NM_AIR_HAS_MESA
+#include "compiler/nir/nir_format_convert.h"
+#endif
+
 namespace nm::air {
 
 #ifdef NM_AIR_HAS_MESA
@@ -515,11 +519,16 @@ public:
         }
 
         mesa_shader_stage stage = MESA_SHADER_COMPUTE;
-        if (entry_.stage == AirStage::Vertex) stage = MESA_SHADER_VERTEX;
+        if (entry_.patch_type != AirPatchType::None) stage = MESA_SHADER_TESS_EVAL;
+        else if (entry_.stage == AirStage::Vertex) stage = MESA_SHADER_VERTEX;
         else if (entry_.stage == AirStage::Fragment) stage = MESA_SHADER_FRAGMENT;
 
         b_ = nir_builder_init_simple_shader(stage, ir3_get_compiler_options(compiler_),
                                             "%s", entry_.func_name.c_str());
+        if (stage == MESA_SHADER_TESS_EVAL) {
+            b_.shader->info.tess._primitive_mode =
+                entry_.patch_type == AirPatchType::Quad ? TESS_PRIMITIVE_QUADS : TESS_PRIMITIVE_TRIANGLES;
+        }
         b_.shader->info.internal = false;
         b_.shader->info.use_legacy_math_rules = false;
         b_.shader->info.num_ubos = 0;
@@ -746,6 +755,12 @@ private:
     LoweredReflectionMeta meta_;
     NmAirStatus status_ = NM_AIR_OK;
     std::string err_;
+    nir_def *tess_draw_va_ = nullptr;
+    nir_def *tess_patch_ = nullptr;
+    nir_def *tess_instance_ = nullptr;
+    nir_def *tess_control_points_ = nullptr;
+    nir_def *tess_cp_index_va_ = nullptr;
+    nir_def *tess_buffer_va_[31] = {};
     uint32_t next_temp_id_ = 0;
     uint32_t inline_depth_ = 0;
     uint32_t dynamic_cf_depth_ = 0;
@@ -3299,6 +3314,8 @@ private:
         meta_.bindings.push_back(b);
     }
 
+#include "air_tessellation.inc"
+
     bool bind_single_entry_arg(const AirArgMeta &arg,
                                uint32_t tid,
                                std::unordered_set<uint32_t> &explicit_frag_vars,
@@ -3681,16 +3698,39 @@ private:
                 record_binding(NM_AIR_BIND_VISIBLE_FN_TABLE, arg, arg.location_index);
                 break;
             }
+            case AirArgKind::PatchControlPoints:
+                if (!tess_init()) return false;
+                av.ssa = nir_imm_int(&b_, 0);  // the handle; only MTL_CONTROL_POINT_FN takes it
+                break;
+            case AirArgKind::PatchInput:
+                if (!tess_init() || !tess_attribute(arg.location_index, nullptr, tid, av)) return false;
+                break;
+            case AirArgKind::PatchId:
+                if (!tess_init()) return false;
+                av.ssa = cast_sysval_to_type(tess_patch_, tid);
+                break;
+            case AirArgKind::PositionInPatch:
+                if (!tess_init()) return false;
+                av.ssa = cast_sysval_to_type(nir_load_tess_coord(&b_), tid);
+                break;
             case AirArgKind::VertexId:
                 av.ssa = cast_sysval_to_type(nir_load_vertex_id(&b_), tid);
                 break;
             case AirArgKind::InstanceId:
+                if (entry_.patch_type != AirPatchType::None) {
+                    if (!tess_init()) return false;
+                    av.ssa = cast_sysval_to_type(tess_instance_, tid);
+                    break;
+                }
                 av.ssa = cast_sysval_to_type(nir_load_instance_id(&b_), tid);
                 break;
             case AirArgKind::BaseVertex:
                 av.ssa = cast_sysval_to_type(nir_load_base_vertex(&b_), tid);
                 break;
             case AirArgKind::BaseInstance:
+                if (entry_.patch_type != AirPatchType::None) {
+                    return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, "[[base_instance]] in a post-tessellation vertex function");
+                }
                 av.ssa = cast_sysval_to_type(nir_load_base_instance(&b_), tid);
                 break;
             case AirArgKind::AmplificationId:
@@ -10554,6 +10594,21 @@ private:
                     if (fpv.is_ptr && fpv.ptr.kind == PtrKind::FunctionRef && fpv.ptr.fn_ref) {
                         callee_mod = fpv.ptr.fn_ref_mod ? fpv.ptr.fn_ref_mod : cur_mod_;
                         callee = fpv.ptr.fn_ref;
+                    }
+                }
+                if (callee && callee->is_declaration && entry_.patch_type != AirPatchType::None) {
+                    AirVal point;
+                    if (contains(callee->name, ".MTL_CONTROL_POINT_FN")) {
+                        if (cargs.empty() || !cargs[0].ssa || !tess_control_point(cargs[0].ssa, inst.type_id, point)) return false;
+                        vals[inst.value_id] = std::move(point);
+                        return true;
+                    }
+                    if (callee->name == "air.get_num_patch_control_points") {
+                        if (!tess_init()) return false;
+                        point.type_id = inst.type_id;
+                        point.ssa = cast_sysval_to_type(tess_control_points_, inst.type_id);
+                        vals[inst.value_id] = std::move(point);
+                        return true;
                     }
                 }
                 if (callee) {

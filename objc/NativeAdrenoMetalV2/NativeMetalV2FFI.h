@@ -831,6 +831,7 @@ int32_t nm_v2_resource_reset_ubwc_flags(NmV2Device *dev,
 #define NM_V2_DRAW_BUNDLE_DRAW_INDEXED        (1u << 15)
 #define NM_V2_DRAW_BUNDLE_VS_CONSTS_INDIRECT  (1u << 16)
 #define NM_V2_DRAW_BUNDLE_FS_CONSTS_INDIRECT  (1u << 17)
+#define NM_V2_DRAW_BUNDLE_TESS                (1u << 18) /* the vertex function is the evaluation stage */
 
 typedef struct NmV2ShaderUboBinding {
     uint32_t stage;      /* 0 = VS, 4 = FS */
@@ -1030,6 +1031,17 @@ int32_t nm_v2_compile_pso_draw_state(NmV2Device *dev,
                                      uint32_t *out_dwords,
                                      uint32_t max_dwords,
                                      uint32_t *out_written_dwords);
+struct NmTessStages; /* pm4_a740_cabi.h */
+/* The same for a tessellation pipeline (tess = NULL: no tessellation). */
+int32_t nm_v2_compile_tess_pso_draw_state(NmV2Device *dev,
+                                          const NmV2RenderPipelineDesc *desc,
+                                          const NmV2RenderPipelineMrtExt *mrt_ext,
+                                          const NmV2RenderPipelineLinkageExt *linkage_ext,
+                                          const NmV2RenderPipelineExt2 *ext2,
+                                          const struct NmTessStages *tess,
+                                          uint32_t *out_dwords,
+                                          uint32_t max_dwords,
+                                          uint32_t *out_written_dwords);
 int32_t nm_v2_compile_pso_draw_state_binning(NmV2Device *dev,
                                              const NmV2RenderPipelineDesc *desc,
                                              const NmV2RenderPipelineMrtExt *mrt_ext,

@@ -268,6 +268,35 @@ AirArgMeta parse_arg_node(const AirModule &mod, const AirMetadata &node) {
             arg.kind = AirArgKind::LayerId;
         } else if (key == "air.viewport_array_index") {
             arg.kind = AirArgKind::ViewportIndex;
+        } else if (key == "air.patch_id") {
+            arg.kind = AirArgKind::PatchId;
+        } else if (key == "air.position_in_patch") {
+            arg.kind = AirArgKind::PositionInPatch;
+        } else if (key == "air.patch_input") {
+            arg.kind = AirArgKind::PatchInput;
+        } else if (key == "air.patch_control_point_input") {
+            arg.kind = AirArgKind::PatchControlPoints;
+            for (; i < node.operands.size(); ++i) {
+                const AirMetadata *member = get_md(mod, node.operands[i]);
+                if (!member || member->kind != MdKind::Node) break;
+                std::string tag;
+                if (member->operands.empty() || !md_is_string(mod, member->operands[0], tag)) continue;
+                if (tag == "air.patch_control_point_function" && member->operands.size() >= 2) {
+                    const AirMetadata *fn = get_md(mod, member->operands[1]);
+                    if (fn && fn->kind == MdKind::Value) arg.control_point_fn_val_id = fn->val_id;
+                } else if (tag == "air.location_index" && member->operands.size() >= 2) {
+                    AirArgMeta::ControlPointAttr attr;
+                    uint64_t loc = 0;
+                    if (md_is_uint(mod, member->operands[1], loc)) attr.location = static_cast<uint32_t>(loc);
+                    for (size_t t = 2; t + 1 < member->operands.size(); ++t) {
+                        std::string name;
+                        if (md_is_string(mod, member->operands[t], name) && name == "air.arg_type_name") {
+                            md_is_string(mod, member->operands[t + 1], attr.type_name);
+                        }
+                    }
+                    arg.control_point_attrs.push_back(std::move(attr));
+                }
+            }
         } else if (key == "air.primitive_id") {
             arg.kind = AirArgKind::PrimitiveId;
         } else if (key == "air.render_target") {
@@ -512,6 +541,15 @@ void parse_entry_list(AirModule &mod, const std::string &named_key, AirStage sta
                         ep.reqd_workgroup_size[0] = static_cast<uint32_t>(x);
                         ep.reqd_workgroup_size[1] = static_cast<uint32_t>(y);
                         ep.reqd_workgroup_size[2] = static_cast<uint32_t>(z);
+                    }
+                } else if (tag == "air.patch" && extra->operands.size() >= 2) {
+                    std::string kind;
+                    if (md_is_string(mod, extra->operands[1], kind)) {
+                        ep.patch_type = kind == "quad" ? AirPatchType::Quad : AirPatchType::Triangle;
+                    }
+                    uint64_t points = 0;
+                    if (extra->operands.size() >= 4 && md_is_uint(mod, extra->operands[3], points)) {
+                        ep.patch_control_points = static_cast<uint32_t>(points);
                     }
                 } else if (tag == "air.max_total_threads_per_threadgroup" && extra->operands.size() >= 2) {
                     uint64_t max_t = 0;

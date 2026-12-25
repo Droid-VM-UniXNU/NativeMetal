@@ -2251,7 +2251,8 @@ impl CommandPlan {
         if stage != 5 && self.active_pass_id == 0 {
             return Err(PlanError::PassNotOpen);
         }
-        if (stage != 0 && stage != 4 && stage != 5)
+        // 0 = vertex, 2 = evaluation (the vertex function of a tessellation pipeline), 4 = fragment, 5 = compute
+        if !matches!(stage, 0 | 2 | 4 | 5)
             || num_vec4s == 0
             || dst_off_vec4s >= 512
             || num_vec4s > 512
@@ -4536,12 +4537,18 @@ impl CommandPlan {
                         }
                     }
                     PlannedOp::BindRenderPipeline { pipeline } if scan_pid != 0 => {
-                        let fs_flags = match &arenas.render_pipelines[*pipeline as usize] {
+                        let (fs_flags, ext2) = match &arenas.render_pipelines[*pipeline as usize] {
                             PlannedRenderPipelineEntry::Inline(idx) => {
-                                arenas.inline_render_pipelines[*idx as usize].pso.fs_flags
+                                let inner = &arenas.inline_render_pipelines[*idx as usize];
+                                (inner.pso.fs_flags, inner.ext2.as_ref())
                             }
-                            PlannedRenderPipelineEntry::Cached { prebuilt, .. } => prebuilt.pso.fs_flags,
+                            PlannedRenderPipelineEntry::Cached { prebuilt, .. } => {
+                                (prebuilt.pso.fs_flags, prebuilt.ext2.as_ref())
+                            }
                         };
+                        if ext2.is_some_and(|e| e.ext2_flags & EXT2_FLAG_TESS != 0) {
+                            set_pass_flag(pass_flags, scan_pid, PASS_FLAG_TESSELLATION);
+                        }
                         if ((fs_flags >> 8) & 0xFF) != 0 {
                             set_pass_flag(pass_flags, scan_pid, PASS_FLAG_FB_FETCH_BARRIER);
                         }
@@ -6026,6 +6033,13 @@ impl CommandPlan {
                                 has_pass_flag(pass_flags, pass_id, PASS_FLAG_UAV_WRITES);
                             let has_midpass_barrier =
                                 has_pass_flag(pass_flags, pass_id, PASS_FLAG_MIDPASS_BARRIER);
+                            // The factor buffer is shared by the binning and the rendering of a pass (Turnip renders
+                            // passes with tessellation in SYSMEM too).
+                            let has_tess = has_pass_flag(pass_flags, pass_id, PASS_FLAG_TESSELLATION);
+                            if has_tess && has_fb_fetch_barrier {
+                                note_reject_detail(format!("pass {pass_id}: framebuffer fetch together with tessellation is unsupported"));
+                                return Err(PlanError::Emit(EmitStatus::UnsupportedFeature));
+                            }
                             let fb_fetch_gmem_unsupported = has_fb_fetch_barrier
                                 && (samples > 1
                                     || !rp.color_attachments.iter().any(|a| a.texture.id != 0));
@@ -6121,11 +6135,14 @@ impl CommandPlan {
                                     if (tiles > 1 && has_uav_write)
                                         || ((has_midpass_barrier || fb_fetch_gmem_unsupported)
                                             && !sysmem_illegal_ds)
+                                        || has_tess
                                         || zero_draw_clear_sysmem
                                         || single_draw_load_store
                                     {
                                         sysmem_reason = if tiles > 1 && has_uav_write {
                                             "gmem downgraded: several bins with storage writes"
+                                        } else if has_tess {
+                                            "gmem downgraded: tessellation"
                                         } else if fb_fetch_gmem_unsupported {
                                             "gmem downgraded: msaa or depth-only fb-fetch"
                                         } else if has_midpass_barrier && !sysmem_illegal_ds {
@@ -9621,11 +9638,15 @@ pub struct PreparedInProcessBatch {
     pub ubwc_flags_initialized: Vec<u64>,
 }
 
+/// `NM_EXT2_FLAG_TESS`
+const EXT2_FLAG_TESS: u32 = 1 << 12;
+
 const PASS_FLAG_SELF_FEEDBACK: u8 = 1 << 0;
 const PASS_FLAG_UAV_WRITES: u8 = 1 << 1;
 const PASS_FLAG_MIDPASS_BARRIER: u8 = 1 << 2;
 const PASS_FLAG_FB_FETCH_BARRIER: u8 = 1 << 3;
 const PASS_FLAG_COLOR_FEEDBACK: u8 = 1 << 4;
+const PASS_FLAG_TESSELLATION: u8 = 1 << 5;
 
 #[inline]
 fn set_pass_flag(flags: &mut Vec<u8>, pass_id: u32, bit: u8) {

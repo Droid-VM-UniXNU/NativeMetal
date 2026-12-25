@@ -1112,7 +1112,8 @@ NmEmitStatus emit_render_pipeline_state_immutable(
     IbWriter &writer, const NmRenderPipelinePayload &pl,
     const NmRenderPipelineMrtExtPayload *mrt_ext = nullptr,
     const NmRenderPipelineLinkageExtPayload *link_ext = nullptr,
-    const NmRenderPipelineExt2Payload *ext2 = nullptr);
+    const NmRenderPipelineExt2Payload *ext2 = nullptr,
+    const NmTessStages *tess = nullptr);
 NmEmitStatus emit_render_pipeline_state_dynamic(
     IbWriter &writer, const NmRenderPipelinePayload &pl,
     const NmRenderPipelineMrtExtPayload *mrt_ext = nullptr,

@@ -234,6 +234,12 @@ public:
     [[nodiscard]] const std::vector<uint32_t> &scratch_words() const { return batch_.words; }
 
     // Begin/End pass tracking for Contract 3 unsplittable-pass enforcement.
+    // A pass drawn straight to memory whose commands do not fit one IB (a WebGPU page with 5000 objects: 1.1 million dwords; the kernel
+    // takes 1048575) goes on in another IB of the same submission. The GPU keeps its state from one IB to the next, so nothing is set up,
+    // cleaned or restored between them, and the writer's knowledge of that state stays. Only between two commands of the pass.
+    [[nodiscard]] bool pass_needs_new_segment() const;
+    [[nodiscard]] NmEmitStatus continue_pass_in_new_segment();
+
     NmEmitStatus begin_pass(uint32_t pass_id, bool unsplittable);
     NmEmitStatus end_pass(uint32_t pass_id);
     [[nodiscard]] bool in_pass() const { return active_pass_id_ != 0; }

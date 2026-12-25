@@ -4052,6 +4052,10 @@ static NmEmitStatus emit_command_batch_opts_for(const uint8_t *batch_bytes, size
             st = ensure_sysmem_ccu_mode();
             if (st != NM_EMIT_OK) return st;
         }
+        if (writer.pass_needs_new_segment()) {
+            st = writer.continue_pass_in_new_segment();
+            if (st != NM_EMIT_OK) return st;
+        }
         const auto &cmd_relocs = relocs_by_cmd[ci];
         const uint32_t n_relocs = limits.skip_reloc_tables ? 0u : static_cast<uint32_t>(cmd_relocs.size());
         const uint32_t n_bos = limits.skip_reloc_tables ? 0u : (cmd.resource_count + n_relocs);

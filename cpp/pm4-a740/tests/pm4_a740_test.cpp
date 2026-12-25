@@ -17182,8 +17182,94 @@ void test_vsc_binning_vs_only_earlypreamble_epilogue_and_fence() {
     std::printf("PASS: test_vsc_binning_vs_only_earlypreamble_epilogue_and_fence\n");
 }
 
+// A pass drawn straight to memory that does not fit one IB goes on in the next one: the same words, only cut between two commands. With
+// the relocation tables (a tool's use) it is refused as before.
+void test_direct_pass_goes_on_in_another_ib() {
+    const uint64_t as_gen = 7;
+    std::vector<NmResourceDescriptor> ress = {
+        make_res(1, NM_RES_TEXTURE_2D, 0x130000000ULL, 256 * 256 * 4, as_gen, NM_FMT_BGRA8_UNORM, 256, 256, 1024, NM_LAYOUT_LINEAR),
+        make_res(2, NM_RES_SHADER_BINARY, 0x131000000ULL, 4096, as_gen), make_res(3, NM_RES_SHADER_BINARY, 0x131010000ULL, 4096, as_gen),
+    };
+    std::vector<uint8_t> pl;
+    auto push_pod = [&](const auto &pod) {
+        const auto off = static_cast<uint32_t>(pl.size());
+        pl.resize(off + sizeof(pod));
+        std::memcpy(pl.data() + off, &pod, sizeof(pod));
+        return off;
+    };
+    NmRenderPassBeginPayload rp{};
+    rp.render_mode = NM_RENDER_MODE_SYSMEM;
+    rp.color_count = rp.sample_count = 1u;
+    rp.render_width = rp.render_height = rp.colors[0].width = rp.colors[0].height = 256u;
+    rp.colors[0].va = ress[0].gpu_addr.va;
+    rp.colors[0].size_bytes = ress[0].gpu_addr.size_bytes;
+    rp.colors[0].stride_bytes = 1024u;
+    rp.colors[0].pixel_format = NM_FMT_BGRA8_UNORM;
+    rp.colors[0].layout = NM_LAYOUT_LINEAR;
+    rp.colors[0].load_action = NM_LOAD_ACTION_CLEAR;
+    rp.colors[0].store_action = NM_STORE_ACTION_STORE;
+    NmRenderPipelinePayload pso{};
+    pso.vs_va = ress[1].gpu_addr.va;
+    pso.fs_va = ress[2].gpu_addr.va;
+    pso.vs_instrlen = pso.fs_instrlen = pso.vs_full_regs = pso.fs_full_regs = pso.vpc_stride = 4u;
+    pso.psize_loc = 255u;
+    pso.vs_out_count = 1u;
+    pso.ps_ij_persp_pixel_regid = 0xFCu;
+    pso.mrt0_format = NM_FMT_BGRA8_UNORM;
+    pso.color_write_mask = 0xFu;
+    std::vector<NmCommandRecord> cmds;
+    auto add = [&](uint32_t opcode, uint32_t flags) -> NmCommandRecord & {
+        cmds.emplace_back();
+        cmds.back().opcode = static_cast<decltype(cmds.back().opcode)>(opcode);
+        cmds.back().flags = static_cast<decltype(cmds.back().flags)>(flags);
+        cmds.back().pass_id = 1;
+        return cmds.back();
+    };
+    NmCommandRecord &begin = add(NM_CMD_BEGIN_PASS, NM_CMD_FLAG_IN_UNSPLITTABLE_PASS);
+    begin.payload_offset = push_pod(rp);
+    begin.payload_bytes = sizeof(rp);
+    begin.inline_args[0] = begin.inline_args[1] = 1u;
+    begin.resource_count = 1u;
+    NmCommandRecord &bind = add(NM_CMD_BIND_RENDER_PIPELINE, NM_CMD_FLAG_IN_UNSPLITTABLE_PASS);
+    bind.payload_offset = push_pod(pso);
+    bind.payload_bytes = sizeof(pso);
+    bind.resource_start = 1u;
+    bind.resource_count = 2u;
+    const uint32_t draws = 20000u;
+    for (uint32_t d = 0u; d < draws; ++d) {
+        NmCommandRecord &dr = add(NM_CMD_DRAW_PRIMITIVES, NM_CMD_FLAG_IN_UNSPLITTABLE_PASS);
+        dr.inline_args[0] = NM_PRIM_TRIANGLE_LIST;
+        dr.inline_args[1] = (6ULL << 32) | (d * 6u);
+        dr.inline_args[2] = 1ULL;
+    }
+    add(NM_CMD_END_PASS, NM_CMD_FLAG_SAFE_SPLIT_POINT).inline_args[0] = 1u;
+    auto batch = build_batch(as_gen, cmds, ress, {}, {}, pl);
+
+    const uint32_t small = 16384u;
+    NmPm4EmitConfig one{1000000u, 65536u, 65536u, 128u}, many{small, 65536u, 65536u, 128u}, tables{small, 65536u, 65536u, 128u};
+    one.flags = many.flags = NM_PM4_EMIT_FLAG_NO_RELOC_TABLES;
+    NmPm4SegmentedResult whole{}, cut{}, refused{};
+    assert(nm_pm4_a740_emit_batch_inprocess(batch.data(), batch.size(), as_gen, &one, &whole) == NM_EMIT_OK);
+    assert(whole.segment_count == 1u && whole.word_count > 2u * small);
+    assert(nm_pm4_a740_emit_batch_inprocess(batch.data(), batch.size(), as_gen, &many, &cut) == NM_EMIT_OK);
+    assert(cut.segment_count >= 3u && cut.word_count == whole.word_count);
+    assert(std::memcmp(cut.words, whole.words, whole.word_count * sizeof(uint32_t)) == 0);
+    uint32_t next = 0u;
+    for (uint32_t i = 0u; i < cut.segment_count; ++i) {
+        assert(cut.segments[i].word_offset == next && cut.segments[i].word_count <= small);
+        assert((cut.segments[i].flags & NM_IB_SEG_CONTAINS_RENDER_PASS) != 0u);
+        next += cut.segments[i].word_count;
+    }
+    assert(next == cut.word_count);
+    assert(nm_pm4_a740_emit_batch_inprocess(batch.data(), batch.size(), as_gen, &tables, &refused) == NM_EMIT_ERR_UNSPLITTABLE_PASS);
+    std::printf("PASS: a direct pass of %u draws goes on in %u IBs\n", draws, cut.segment_count);
+    nm_pm4_a740_result_free(&whole);
+    nm_pm4_a740_result_free(&cut);
+}
+
 int main(int argc, char **argv) {
     test_standalone_scanout();
+    if (argc != 2) test_direct_pass_goes_on_in_another_ib();
     if (argc == 2 && !std::strcmp(argv[1], "--scanout-only")) return 0;
     test_unsupported_chip_rejected();
     const char *full_rd = (argc >= 2) ? argv[1] : nullptr;

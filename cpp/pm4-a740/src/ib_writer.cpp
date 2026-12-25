@@ -454,6 +454,29 @@ NmEmitStatus IbWriter::close_current_segment(bool emit_post_barrier, bool is_fin
     return NM_EMIT_OK;
 }
 
+bool IbWriter::pass_needs_new_segment() const {
+    // Every command of a pass needs far less than this; a small limit (tests) keeps a quarter.
+    const uint32_t reserve = std::min(65536u, limits_.max_dwords_per_ib / 4u);
+    return in_pass() && limits_.skip_reloc_tables && segment_open_ && !concurrent_bin_active_ &&
+           segment_bo_dwords(current_segment_dwords(), current_segment_ib2_dwords()) + reserve > limits_.max_dwords_per_ib;
+}
+
+NmEmitStatus IbWriter::continue_pass_in_new_segment() {
+    if (!in_pass() || !segment_open_ || batch_.segments.empty() || concurrent_bin_active_) return NM_EMIT_ERR_INVALID_ARGUMENT;
+    if (batch_.segments.size() >= limits_.max_segments) return NM_EMIT_ERR_SEGMENT_LIMIT_EXCEEDED;
+    break_sds_coalesce();
+    NmIbSegmentDesc seg{};
+    seg.ib_index = static_cast<uint32_t>(batch_.segments.size());
+    seg.word_offset = static_cast<uint32_t>(batch_.words.size());
+    seg.bo_ref_start = static_cast<uint32_t>(batch_.bo_refs.size());
+    seg.reloc_start = static_cast<uint32_t>(batch_.relocs.size());
+    seg.flags = batch_.segments.back().flags & ~(NM_IB_SEG_HAS_PRE_BARRIER | NM_IB_SEG_HAS_POST_BARRIER);
+    batch_.segments.push_back(seg);
+    current_segment_ib2_dwords_ = 0;
+    seg_bo_index_.reset();
+    return NM_EMIT_OK;
+}
+
 NmEmitStatus IbWriter::begin_pass(uint32_t pass_id, bool unsplittable) {
     if (pass_id == 0 || active_pass_id_ != 0) {
         return NM_EMIT_ERR_INVALID_ARGUMENT;

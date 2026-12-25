@@ -12658,6 +12658,11 @@ fn batch_commit_impl(
                             let pm4_path = format!("{}/batch_{:04}.pm4", dir, next_id);
                             let bytes: Vec<u8> = all_words.iter().flat_map(|w| w.to_le_bytes()).collect();
                             sync_write(&pm4_path, &bytes);
+                            // The draws of a tiled pass (its binning pass included) are in IB2s, not in the words above.
+                            if !ib2_words.is_empty() {
+                                let ib2: Vec<u8> = ib2_words.iter().flat_map(|w| w.to_le_bytes()).collect();
+                                sync_write(&format!("{}/batch_{:04}.ib2", dir, next_id), &ib2);
+                            }
                             let txt_path = format!("{}/batch_{:04}.txt", dir, next_id);
                             let mut info = format!(
                                 "batch_id={} cmds={} leases={} words={} segs={} scoped_imports={} has_compute={} has_render={} gmem={} sysmem={}\n",

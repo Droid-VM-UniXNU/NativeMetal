@@ -2646,6 +2646,10 @@ NmEmitStatus IbWriter::emit_a7xx_static_regs() {
         RB_A2D_DEST_BUFFER_ARRAY_PITCH(CHIP, .dword = 0u),
     };
     for (const auto &r : static_pkt4) {
+        // On the Adreno 750 KGSL protects these two (its CP_PROTECT table has 0xb602-0xb607 and 0x8e79-0x9100) and sets them itself. A
+        // write from a command buffer stops the CP: "Protected mode error | WRITE | addr=0xb602". Turnip leaves them alone there too.
+        if (NM_PM4_KGSL_HOST && a750 &&
+            (r.reg == 0xb602u /* TPL1_DBG_ECO_CNTL1 */ || r.reg == 0x8e79u /* RB_UNKNOWN_8E79 */)) continue;
         st = emit_reg32(r);
         if (st != NM_EMIT_OK) return st;
     }

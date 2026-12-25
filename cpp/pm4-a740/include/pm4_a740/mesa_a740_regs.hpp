@@ -66,6 +66,12 @@ struct fd_reg_pair {
 #define NM_PM4_ENABLE_A8XX 1
 #endif
 
+// The GPU belongs to Qualcomm's KGSL driver, as under a VM on an Android phone: registers KGSL protects are left to it. 0: UniXNU's own
+// GPU driver on the tablet itself, which lets a command buffer write them.
+#ifndef NM_PM4_KGSL_HOST
+#define NM_PM4_KGSL_HOST 1
+#endif
+
 // Call `fn<CHIP>(args...)` for the register layout of the chip `writer` (an IbWriter) emits for.
 // Functions that write chip-templated Mesa packers (`REG(CHIP, ...)`) are `template <chip CHIP>`
 // bodies named `*_for`, reached through a same-signature non-template wrapper using this macro.

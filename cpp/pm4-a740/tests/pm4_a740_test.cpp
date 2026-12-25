@@ -412,6 +412,18 @@ void test_unsupported_chip_rejected() {
         nm::pm4::SegmentedBatch output;
         assert(nm::pm4::emit_command_batch(blob.data(), blob.size(), gen, limits, output) == NM_EMIT_OK);
         assert(!output.words.empty());
+        // The registers KGSL protects on the Adreno 750: a write from a command buffer stops its CP.
+        bool wrote_protected = false;
+        for (size_t i = 0; i < output.words.size();) {
+            const uint32_t h = output.words[i], type = h >> 28, count = type == 4u ? (h & 0x7fu) : (h & 0x3fffu);
+            assert(type == 4u || type == 7u);
+            if (type == 4u) {
+                const uint32_t first = (h >> 8) & 0x3ffffu;
+                for (const uint32_t reg : {0xb602u, 0x8e79u}) wrote_protected |= reg >= first && reg < first + count;
+            }
+            i += 1u + count;
+        }
+        assert(wrote_protected == !(NM_PM4_KGSL_HOST && chip == NM_ADRENO750_CHIP_ID));
     }
     std::printf("PASS: %s chip_id rejected with NM_EMIT_ERR_UNSUPPORTED_FEATURE; A740/A750 emit\n",
                 NM_PM4_ENABLE_A8XX ? "unknown" : "A830/unknown");

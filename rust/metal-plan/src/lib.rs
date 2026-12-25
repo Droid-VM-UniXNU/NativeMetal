@@ -4980,6 +4980,57 @@ mod tests {
             assert_eq!(got, exp, "mismatch at step {step} tok={} stg={stg} acc={acc}", tok.id);
         }
 
+        // The same with each batch's writes declared before its first access: the same barriers, though reads of bytes that nothing in
+        // the batch writes are not remembered. With one resource's writes left out of the declaration, never less than the oracle asks for.
+        for round in 0..400u32 {
+            let mut next = |n: usize| {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                ((seed >> 32) as usize) % n
+            };
+            let writers = [next(tokens.len()), next(tokens.len()), next(tokens.len())];
+            let ops: Vec<(NmResourceToken, u32, u32)> = (0..40)
+                .map(|_| {
+                    let t = next(tokens.len());
+                    let acc = if writers.contains(&t) { accesses[next(4)] } else { [ACCESS_READ, ACCESS_EXEC][next(2)] };
+                    (tokens[t], stages[next(stages.len())], acc)
+                })
+                .collect();
+            let undeclared = (round % 2 == 1).then(|| tokens[writers[0]]);
+            fast.clear();
+            oracle.clear();
+            for &(tok, _, acc) in &ops {
+                if (acc & ACCESS_WRITE) != 0 && Some(tok) != undeclared {
+                    fast.declare_write(reg.alias_domain_if_registered(tok).unwrap());
+                }
+            }
+            fast.seal_writes();
+            for (step, &(tok, stg, acc)) in ops.iter().enumerate() {
+                let peek = fast.peek_prior_access(&reg, tok, stg, acc);
+                let got = fast.record_access(&reg, tok, stg, acc);
+                assert_eq!(peek, got, "round {round} step {step}: a peek sees what the access gets");
+                let exp = oracle.record_access(&reg, tok, stg, acc);
+                if undeclared.is_none() {
+                    assert_eq!(got, exp, "round {round} step {step} tok={} stg={stg} acc={acc}", tok.id);
+                } else if let Some(e) = exp {
+                    // The oracle forgets what a barrier covered; the wait for an undeclared write covers more than it knows.
+                    let g = got.unwrap_or_else(|| panic!("round {round} step {step} tok={}: no barrier, oracle {e:?}", tok.id));
+                    assert_eq!(g.src_stages & e.src_stages, e.src_stages, "round {round} step {step} tok={}", tok.id);
+                    assert!(g.flush_gpu_writes || !e.flush_gpu_writes);
+                    assert!(g.invalidate_gpu_reads || !e.invalidate_gpu_reads);
+                }
+            }
+        }
+        fast.clear();
+        oracle.clear();
+        fast.declare_write(reg.alias_domain_if_registered(h_a).unwrap());
+        fast.seal_writes();
+        for tok in [standalone, view1, h_disjoint, unrelated] {
+            assert!(fast.record_access(&reg, tok, 2, ACCESS_READ).is_none());
+        }
+        assert!(fast.is_empty(), "reads of bytes nobody writes were remembered");
+        assert!(fast.record_access(&reg, h_view, 2, ACCESS_READ).is_none() && !fast.is_empty());
+        fast.clear();
+
         // 3. 10,000-access / 500-resource stress & latency test (WindowServer desktop frame scale).
         let mut stress_tokens = Vec::with_capacity(500);
         for i in 0..500u64 {

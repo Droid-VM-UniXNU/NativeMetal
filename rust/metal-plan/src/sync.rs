@@ -614,6 +614,59 @@ impl HeapHazardState {
     }
 }
 
+/// The bytes a batch writes, one entry for each run of them in one root resource or heap, sorted, not overlapping. A read of anything else
+/// has nothing to wait for and nothing in the batch waits for it, so `HazardTracker` need not remember it: a frame of 5000 draws reads
+/// thousands of buffers in a heap and writes three textures.
+#[derive(Debug, Default)]
+struct WrittenBytes {
+    /// All of the batch's writes were declared before its first access.
+    complete: bool,
+    /// (root or heap id, generation, first byte, end)
+    runs: Vec<(u64, u32, u64, u64)>,
+}
+
+impl WrittenBytes {
+    fn clear(&mut self) {
+        self.complete = false;
+        self.runs.clear();
+    }
+
+    /// A domain as the root or heap it is part of and the bytes there. Without a range of its own it is all of them.
+    #[inline]
+    fn run_of(dom: AliasDomain) -> (u64, u32, u64, u64) {
+        let (tok, start, end) = match dom {
+            AliasDomain::WholeRoot(t) | AliasDomain::WholeHeap(t) | AliasDomain::HeapUnrangedChild { heap_token: t, .. } => {
+                (t, 0, u64::MAX)
+            }
+            AliasDomain::HeapRange(r) => match r.offset.checked_add(r.size) {
+                Some(end) if r.size != 0 => (r.heap_token, r.offset, end),
+                _ => (r.heap_token, 0, u64::MAX),
+            },
+        };
+        (tok.id, tok.generation, start, end)
+    }
+
+    fn seal(&mut self) {
+        self.runs.sort_unstable();
+        self.runs.dedup_by(|b, a| {
+            let joined = a.0 == b.0 && a.1 == b.1 && b.2 <= a.3;
+            if joined {
+                a.3 = a.3.max(b.3);
+            }
+            joined
+        });
+        self.complete = true;
+    }
+
+    /// The declared run that `run` touches, if there is one.
+    #[inline]
+    fn touching(&self, run: (u64, u32, u64, u64)) -> Option<(u64, u32, u64, u64)> {
+        let (id, generation, start, end) = run;
+        let i = self.runs.partition_point(|r| (r.0, r.1) < (id, generation) || ((r.0, r.1) == (id, generation) && r.3 <= start));
+        self.runs.get(i).copied().filter(|r| r.0 == id && r.1 == generation && r.2 < end)
+    }
+}
+
 /// Tracks RAW, WAR, WAW, and aliased-heap hazards inside a command buffer and emits minimal barriers.
 ///
 /// Uses O(1) root-token hash maps for standalone resources and views (eliminating O(N^2) linear
@@ -635,6 +688,7 @@ pub struct HazardTracker {
     domain_cache: [Option<(u64, u64, (u64, u32, u16, u16), AliasDomain)>; 512],
     cached_reg_id: u64,
     cached_domain_epoch: u64,
+    written: WrittenBytes,
 }
 
 impl Default for HazardTracker {
@@ -649,6 +703,7 @@ impl Default for HazardTracker {
             domain_cache: [None; 512],
             cached_reg_id: 0,
             cached_domain_epoch: 0,
+            written: WrittenBytes::default(),
         }
     }
 }
@@ -680,6 +735,17 @@ impl HazardTracker {
     #[inline]
     pub fn seed_alias_domain(&mut self, reg_id: u64, epoch: u64, token: NmResourceToken, dom: AliasDomain) {
         self.domain_cache[Self::domain_slot(token.id)] = Some((reg_id, epoch, Self::root_key(token), dom));
+    }
+
+    /// The batch may write this domain. After the last of them, `seal_writes`, before the batch's first access.
+    #[inline]
+    pub fn declare_write(&mut self, dom: AliasDomain) {
+        self.written.runs.push(WrittenBytes::run_of(dom));
+    }
+
+    /// Every write of the batch has been declared, so reads of other bytes are not remembered from here to `clear`.
+    pub fn seal_writes(&mut self) {
+        self.written.seal();
     }
 
     #[inline]
@@ -859,7 +925,26 @@ impl HazardTracker {
         let mut domain_is_heap = false;
         let mut touches_cross_domain = false;
 
-        match self.lookup_alias_domain(registry, token) {
+        let domain = self.lookup_alias_domain(registry, token);
+        if self.written.complete {
+            let run = WrittenBytes::run_of(domain);
+            let declared = self.written.touching(run);
+            if !cur_writes {
+                if declared.is_none() {
+                    return None;
+                }
+            } else if !declared.is_some_and(|d| d.2 <= run.2 && run.3 <= d.3) {
+                // A write nobody declared: earlier reads of these bytes may have gone unremembered. Wait for everything before it, once,
+                // and remember the reads after it.
+                if push_access || clear_history {
+                    self.written.runs.push(run);
+                    self.written.seal();
+                }
+                src_stages = native_metal_schema::stage_mask::ALL_COMMANDS;
+                invalidate_gpu_reads = cur_reads;
+            }
+        }
+        match domain {
             AliasDomain::WholeRoot(root) => {
                 let rkey = Self::root_key(root);
                 if !push_access && !clear_history {
@@ -1393,6 +1478,7 @@ impl HazardTracker {
     }
 
     pub fn clear(&mut self) {
+        self.written.clear();
         if !self.root_states.is_empty() {
             self.root_states.clear();
         }

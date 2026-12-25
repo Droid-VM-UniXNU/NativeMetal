@@ -1525,6 +1525,9 @@ impl ResourceRegistry {
                         resources.push(desc);
                         let dom = res.alias_domain;
                         hazards.seed_alias_domain(reg_id, epoch, token, dom);
+                        if (access & crate::sync::ACCESS_WRITE) != 0 {
+                            hazards.declare_write(dom);
+                        }
                         if let Some(m) = meta.as_deref_mut() {
                             if matches!(dom, AliasDomain::HeapUnrangedChild { .. })
                                 || matches!(dom, AliasDomain::HeapRange(r) if r.size == 0)
@@ -1558,7 +1561,8 @@ impl ResourceRegistry {
                             pending_cache_prep.push((desc, access));
                         }
                         if let Some(parent) = res.parent_token {
-                            if parent != token {
+                            // Buffers of one heap come one after another; the heap needs one entry, not thousands.
+                            if parent != token && ancestors.last() != Some(&(parent, access)) {
                                 ancestors.push((parent, access));
                             }
                         }
@@ -1626,6 +1630,7 @@ impl ResourceRegistry {
             pinned_new_end = leases.entries.len();
         }
         ancestors.clear();
+        hazards.seal_writes();
         if !self.pending_ubwc_flag_inits.is_empty() {
             if let Some(m) = meta.as_deref_mut() {
                 for &(tok, _) in &leases.entries[..orig_len] {

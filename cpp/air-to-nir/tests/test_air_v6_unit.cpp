@@ -8167,8 +8167,9 @@ int main() {
         if (ir3_spill_matrix_exceeds_budget(1000000u, 0u, kIr3PostFinalizeBlockDefLimit)) guard_ok = false;
         if (ir3_spill_matrix_exceeds_budget(185u, 47944u, kIr3PostFinalizeBlockDefLimit)) guard_ok = false;   // MPSMatrix max (~8.87M)
         if (ir3_spill_matrix_exceeds_budget(481u, 18190u, kIr3PostFinalizeBlockDefLimit)) guard_ok = false;   // RenderBox max (~8.75M)
-        if (ir3_spill_matrix_exceeds_budget(4096u, 4096u, kIr3PostFinalizeBlockDefLimit)) guard_ok = false;   // Exact 16M boundary
-        if (!ir3_spill_matrix_exceeds_budget(4096u, 4097u, kIr3PostFinalizeBlockDefLimit)) guard_ok = false;  // Just over 16M
+        if (ir3_spill_matrix_exceeds_budget(2734u, 27823u, kIr3PostFinalizeBlockDefLimit)) guard_ok = false;  // GFXBench Aztec Ruins (~76.1M)
+        if (ir3_spill_matrix_exceeds_budget(9600u, 10000u, kIr3PostFinalizeBlockDefLimit)) guard_ok = false;  // Exact 96M boundary
+        if (!ir3_spill_matrix_exceeds_budget(9600u, 10001u, kIr3PostFinalizeBlockDefLimit)) guard_ok = false; // Just over 96M
         if (!ir3_spill_matrix_exceeds_budget(3014u, 104095u, kIr3PostFinalizeBlockDefLimit)) guard_ok = false; // MXI 4x4 (~313M)
         if (!ir3_spill_matrix_exceeds_budget(9029u, 387006u, kIr3PreFinalizeBlockDefLimit)) guard_ok = false;  // MXI 8x8 (~3.49B)
         if (ir3_spill_matrix_exceeds_budget(1510u, 35469u, kIr3PreFinalizeBlockDefLimit)) guard_ok = false;    // MPSMatrix pre-fin (~53.6M)

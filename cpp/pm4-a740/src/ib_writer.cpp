@@ -2599,19 +2599,30 @@ NmEmitStatus IbWriter::ensure_a740_3d_static_init() {
     return NM_CHIP_DISPATCH(*this, ensure_a740_3d_static_init_for);
 }
 
-// The Adreno 750's CCU static registers, once the CP runs its BR thread alone. RB is BR's hardware: written on both threads, BV's write
-// has no register to go to, and the CP reports "AHB bus error, CP_RL_ERROR_DETAILS_0:0x10008e07" with every command buffer.
+// RB's registers outside its contexts. RB is hardware of the CP's BR thread: written while both threads run, BV's write has no register
+// to go to, and on the Adreno 750 the CP reports it with every command buffer ("AHB bus error, CP_RL_ERROR_DETAILS_0:0x10008e07").
+static bool is_rb_static_reg(uint32_t reg) { return reg >= 0x8e00u && reg < 0x8f00u; }
+
 NmEmitStatus IbWriter::emit_a750_br_static_regs() {
     constexpr chip CHIP = A7XX;
     NmEmitStatus st = emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
     if (st != NM_EMIT_OK) return st;
-    st = emit_reg32(RB_CCU_CNTL(
-        CHIP,
-        .concurrent_resolve_mode = CONCURRENT_RESOLVE_MODE_2,
-        .concurrent_unresolve_mode = CONCURRENT_UNRESOLVE_MODE_FULL,
-    ));
-    if (st != NM_EMIT_OK) return st;
-    return emit_reg32(RB_CCU_DBG_ECO_CNTL(CHIP, .dword = 0x02082000u));
+    const struct fd_reg_pair regs[] = {
+        RB_CCU_CNTL(
+            CHIP,
+            .concurrent_resolve_mode = CONCURRENT_RESOLVE_MODE_2,
+            .concurrent_unresolve_mode = CONCURRENT_UNRESOLVE_MODE_FULL,
+        ),
+        A6XX_RB_DBG_ECO_CNTL(.dword = 0x00000001u),
+        A6XX_RB_RBP_CNTL(.dword = 0u),
+        RB_CCU_DBG_ECO_CNTL(CHIP, .dword = 0x02082000u),
+        RB_UNKNOWN_8E09(CHIP, .dword = 0x7u),
+    };
+    for (const auto &r : regs) {
+        st = emit_reg32(r);
+        if (st != NM_EMIT_OK) return st;
+    }
+    return NM_EMIT_OK;
 }
 
 NmEmitStatus IbWriter::emit_a7xx_static_regs() {
@@ -2669,8 +2680,7 @@ NmEmitStatus IbWriter::emit_a7xx_static_regs() {
         RB_A2D_DEST_BUFFER_ARRAY_PITCH(CHIP, .dword = 0u),
     };
     for (const auto &r : static_pkt4) {
-        // These two wait for the BR thread on the Adreno 750: emit_a750_br_static_regs().
-        if (a750 && (r.reg == REG_A7XX_RB_CCU_CNTL || r.reg == REG_A7XX_RB_CCU_DBG_ECO_CNTL)) continue;
+        if (a750 && is_rb_static_reg(r.reg)) continue;   // once the BR thread runs alone: emit_a750_br_static_regs()
         // On the Adreno 750 KGSL protects these two (its CP_PROTECT table has 0xb602-0xb607 and 0x8e79-0x9100) and sets them itself. A
         // write from a command buffer stops the CP: "Protected mode error | WRITE | addr=0xb602". Turnip leaves them alone there too.
         if (NM_PM4_KGSL_HOST && a750 &&

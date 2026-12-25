@@ -423,7 +423,7 @@ void test_unsupported_chip_rejected() {
         nm::pm4::SegmentedBatch batch{};
         assert(w.finish(batch) == NM_EMIT_OK);
         // The registers KGSL protects on the Adreno 750: a write from a command buffer stops its CP.
-        // And the CCU's static registers, which only the BR thread has: on the Adreno 750 never written while both threads run.
+        // And RB's registers outside its contexts, which only the BR thread has: on the Adreno 750 never written while both threads run.
         bool wrote_protected = false, both_threads = false;
         unsigned ccu_writes = 0;
         for (size_t i = 0; i < batch.words.size();) {
@@ -432,9 +432,9 @@ void test_unsupported_chip_rejected() {
             if (type == 4u) {
                 const uint32_t first = (h >> 8) & 0x3ffffu;
                 for (const uint32_t reg : {0xb602u, 0x8e79u}) wrote_protected |= reg >= first && reg < first + count;
-                for (const uint32_t reg : {0x8e06u, 0x8e07u}) {
-                    if (reg < first || reg >= first + count) continue;
-                    ccu_writes++;
+                for (uint32_t reg = first; reg < first + count; reg++) {
+                    if (reg < 0x8e00u || reg >= 0x8f00u) continue;
+                    ccu_writes += reg == 0x8e06u || reg == 0x8e07u;
                     assert(!(both_threads && chip == NM_ADRENO750_CHIP_ID));
                 }
             } else if (((h >> 16) & 0x7fu) == CP_THREAD_CONTROL) {

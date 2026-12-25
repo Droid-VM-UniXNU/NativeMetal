@@ -895,8 +895,15 @@ uint16_t bc_raw_copy_alias_format(uint16_t fmt, uint32_t &bw_out, uint32_t &bh_o
 // The format a byte-exact blit copy moves a texture's bytes as, where that is not its own. RGB9E5's words go as R32_UINT, like Turnip's
 // copies (tu_clear_blit.cc copy_format). As FMT6_9_9_9_E5_FLOAT with 32-bit floats between the units the 2D engine of an Adreno 750 never
 // finished: KGSL reported a hang at the first face of GFXBench Aztec Ruins' light probe and took the app's context away.
+// SNORM16 goes as UNORM16, as map_a2d_raw_copy_fmt has it for 8 bits: 0x8000 would become 0x8001.
 uint16_t raw_copy_format(uint16_t fmt) {
-    return fmt == NM_FMT_RGB9E5_FLOAT ? static_cast<uint16_t>(NM_FMT_R32_UINT) : fmt;
+    switch (fmt) {
+        case NM_FMT_RGB9E5_FLOAT: return NM_FMT_R32_UINT;
+        case NM_FMT_R16_SNORM:    return NM_FMT_R16_UNORM;
+        case NM_FMT_RG16_SNORM:   return NM_FMT_RG16_UNORM;
+        case NM_FMT_RGBA16_SNORM: return NM_FMT_RGBA16_UNORM;
+        default:                  return fmt;
+    }
 }
 
 // Format for a byte-exact blit copy. 4:2:2 textures (MTLPixelFormatGBGR422 / BGRG422) have no A2D render format

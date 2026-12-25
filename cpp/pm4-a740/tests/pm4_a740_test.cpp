@@ -4921,14 +4921,16 @@ void test_ycbcr422_blit_copies_are_raw_16bit() {
 }
 
 // RGB9E5 textures: a byte-exact copy moves their words as R32_UINT (Mesa tu_clear_blit.cc copy_format), in both directions and between
-// textures, tiled or not; a scaled one (mipmaps) keeps the format, with half floats between the units (format_to_ifmt).
+// textures, tiled or not, and those of RG16_SNORM as UNORM; a scaled one (mipmaps) keeps the format, with half floats between the units (format_to_ifmt).
 void test_rgb9e5_blit_copies_are_raw_32bit() {
     const uint64_t as_gen = 1;
     const uint64_t buf_va = NM_ADRENO740_VA_START + 0x100000ULL;
     const uint64_t tex_va = NM_ADRENO740_VA_START + 0x200000ULL;
     const uint64_t tex2_va = NM_ADRENO740_VA_START + 0x300000ULL;
-    const uint16_t fmt = NM_FMT_RGB9E5_FLOAT;
+    struct Case { uint16_t fmt; uint32_t hw_fmt, ifmt; };
+    for (const Case &k : {Case{NM_FMT_RGB9E5_FLOAT, FMT6_32_UINT, R2D_INT32}, Case{NM_FMT_RG16_SNORM, FMT6_16_16_UNORM, R2D_FLOAT32}})
     for (const uint16_t layout : {static_cast<uint16_t>(NM_LAYOUT_LINEAR), static_cast<uint16_t>(NM_LAYOUT_TILED_6_3)}) {
+        const uint16_t fmt = k.fmt;
         std::vector<NmResourceDescriptor> ress = {
             make_res(1, NM_RES_BUFFER, buf_va, 0x40000, as_gen),
             make_res(2, NM_RES_TEXTURE_2D, tex_va, 0x40000, as_gen, fmt, 256, 256, 1024),
@@ -4967,7 +4969,7 @@ void test_rgb9e5_blit_copies_are_raw_32bit() {
             c.opcode = op;
             c.flags = NM_CMD_FLAG_SAFE_SPLIT_POINT;
             c.payload_bytes = sizeof(cp);
-            check(c, payload, FMT6_32_UINT, R2D_INT32);
+            check(c, payload, k.hw_fmt, k.ifmt);
         }
         NmCommandRecord ct{};
         ct.opcode = NM_CMD_BLIT_COPY_TEXTURE;
@@ -4978,8 +4980,8 @@ void test_rgb9e5_blit_copies_are_raw_32bit() {
         ct.inline_args[3] = 1024ULL | (1024ULL << 32u);
         ct.inline_args[4] = static_cast<uint64_t>(fmt) | (static_cast<uint64_t>(fmt) << 16u) |
                             (static_cast<uint64_t>(layout) << 32u) | (static_cast<uint64_t>(layout) << 48u);
-        check(ct, {}, FMT6_32_UINT, R2D_INT32);
-        if (layout == NM_LAYOUT_LINEAR) {
+        check(ct, {}, k.hw_fmt, k.ifmt);
+        if (fmt == NM_FMT_RGB9E5_FLOAT && layout == NM_LAYOUT_LINEAR) {
             NmMipmapGenPayload mp{};
             mp.base_va = tex_va;
             mp.total_size_bytes = 0x40000;
@@ -4999,7 +5001,7 @@ void test_rgb9e5_blit_copies_are_raw_32bit() {
             check(cm, mip, FMT6_9_9_9_E5_FLOAT, R2D_FLOAT16);
         }
     }
-    printf("PASS: RGB9E5 buffer<->texture and texture copies move R32_UINT words; its mipmaps use half floats\n");
+    printf("PASS: RGB9E5 buffer<->texture and texture copies move R32_UINT words, RG16_SNORM ones UNORM; its mipmaps use half floats\n");
 }
 
 void test_240_silicon_audit_regressions() {

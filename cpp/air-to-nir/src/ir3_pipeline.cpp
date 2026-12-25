@@ -12906,6 +12906,7 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
     if (v->pvtmem_per_wave)        refl.flags |= NM_AIR_REFL_PVTMEM_PER_WAVE;
     if (v->frag_face)              refl.flags |= NM_AIR_REFL_FRAG_FACE;
     if (res.meta.uses_simdgroup_matrix) refl.flags |= NM_AIR_REFL_USES_SIMDGROUP_MATRIX;
+    if (res.meta.encodes_state) refl.flags |= NM_AIR_REFL_ENCODES_STATE;
     if (entry.stage == AirStage::Compute && (v->cs.force_linear_dispatch || res.meta.uses_subgroups || res.meta.uses_simdgroup_matrix)) refl.flags |= NM_AIR_REFL_CS_FORCE_LINEAR;
     if (entry.stage == AirStage::Compute && v->cs.round_robin_mode)      refl.flags |= NM_AIR_REFL_CS_ROUND_ROBIN;
     if (entry.stage == AirStage::Compute && (v->has_barrier || variable_barrier))

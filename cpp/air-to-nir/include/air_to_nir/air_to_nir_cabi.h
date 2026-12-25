@@ -95,6 +95,7 @@ enum NmAirReflectionFlags {
     NM_AIR_REFL_USES_SIMDGROUP_MATRIX = 1u << 26, /* Compute kernel sees virtual 32-lane simdgroups (any subgroup op) */
     NM_AIR_REFL_CS_WGS_IDIV        = 1u << 27, /* Compute divides by workgroup_size */
     NM_AIR_REFL_CS_WGS_LOOP        = 1u << 28, /* Compute loop step/bound depends on workgroup_size */
+    NM_AIR_REFL_ENCODES_STATE      = 1u << 29, /* Sets pipelines or buffers of indirect commands, or encodes dispatches */
 };
 
 typedef enum NmAirBindingKind {

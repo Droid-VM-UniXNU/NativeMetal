@@ -11807,6 +11807,7 @@ struct NMV2FastSpecEntry {
     uint32_t _wgoffsetConstid;
     uint32_t _maxWaves;
     BOOL _hasBarrier;
+    std::atomic<uint64_t> _handle; // nm_v2_pipeline_handle
     BOOL _usesSubgroups;
     int32_t _constsUboIdx;
     uint32_t _constantDataOffset;
@@ -11906,6 +11907,7 @@ static constexpr uint32_t kNMV2MaxVertexAttrs = 16;
 
 @interface NMV2RenderPipelineState : NMV2Object <MTLRenderPipelineState> {
 @public
+    std::atomic<uint64_t> _handle; // nm_v2_pipeline_handle
     NMV2TessStages *_tessStages; // tessellation pipeline: nil otherwise
     uint32_t _tessPrimType;      // NM_PRIM_TRIANGLE_PATCH / NM_PRIM_QUAD_PATCH
     uint32_t _tessCpIndexType;   // MTLTessellationControlPointIndexType
@@ -12606,6 +12608,7 @@ struct NMV2ThreadPtrScope {
 };
 
 @class NMV2CommandBuffer;
+@class NMV2IndirectCommandBuffer, NMV2DeferredRenderCommandEncoder;
 
 // ---- Resource sets ------------------------------------------------------------------------------
 // WebKit declares every buffer of a WebGPU render bundle with one useResources: per frame, thousands
@@ -13003,6 +13006,9 @@ static std::unordered_map<std::string, NMV2ProfAgg> &nm_v2_prof_map(void) {
     NSMutableArray<NMV2Texture *> *_xr10Presents;
     NSMutableArray *_xr10Waits; // event, value, event, value ...: the decoding waits for them too
     BOOL _xr10Signals;          // an event has been signalled
+    BOOL _late;                 // holds a pass that another command buffer put off, encoded as that one runs with the GPU idle
+    NSMutableArray<NMV2IndirectCommandBuffer *> *_lateIcbs; // which shaders of that pass write
+    NSMutableArray<NMV2CmdSegment *> *_lateSegments; // of that kind, for the submission under way to run next
     BOOL _xr10Internal;         // converts: its own use of the companions is not recorded
     NSMutableArray<NMV2PendingEventOp *> *_pendingEventWaits;
     NSMutableArray<NMV2PendingEventOp *> *_pendingEventSignals;
@@ -13146,6 +13152,11 @@ static std::unordered_map<std::string, NMV2ProfAgg> &nm_v2_prof_map(void) {
 - (BOOL)_sealCurrentBatchSegment;
 - (void)_emitPendingGpuRotPresents;
 - (void)_useXR10:(NMV2Texture *)companion write:(BOOL)write overwrites:(BOOL)overwrites;
+- (id<MTLRenderCommandEncoder>)_renderCommandEncoderNow:(MTLRenderPassDescriptor *)desc;
+- (void)_appendLate:(void (^)(NMV2CommandBuffer *late))encode;
+- (void)_encodePass:(MTLRenderPassDescriptor *)desc from:(NSArray<NMV2DeferredRenderCommandEncoder *> *)encoders;
+- (NMV2Buffer *)_copyRanges:(const std::vector<std::pair<NMV2Buffer *, NSUInteger>> &)sources;
+- (void)_noteSurfaceUses:(const std::vector<NMV2CmdPhysAccess> &)accesses;
 - (void)_encodeXR10:(NSMutableArray<NMV2Texture *> *)list decode:(BOOL)decode;
 - (NMV2CommandBuffer *)_finishXR10;
 - (BOOL)_recordCommandAccesses:(const std::vector<NMV2CmdPhysAccess> &)accesses
@@ -13215,9 +13226,12 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
 // ---- Indirect command buffers -------------------------------------------------------------------
 // The CPU's side of a command: what its setters were given. executeCommandsInBuffer: draws from it
 // with the encoder's own methods.
+// What a shader encoded is taken over into it when the shader has run (_takeRecords); a pass that needs that is encoded only when the
+// command buffer runs (_appendLate:).
 struct NMV2IcbBinding {
     __strong NMV2Buffer *buffer;
     uint64_t offset;
+    uint32_t stride;        // UINT32_MAX: the pipeline's
     uint8_t index;
     BOOL fragment;
 };
@@ -13233,27 +13247,66 @@ struct NMV2IcbCommand {
     int32_t baseVertex;
     uint32_t baseInstance;
 };
+struct NMV2IcbDispatch {
+    __strong NMV2ComputePipelineState *pipeline;
+    std::vector<NMV2IcbBinding> bindings;
+    std::vector<std::pair<uint32_t, uint32_t>> memory;  // threadgroup memory: index, length
+    uint32_t kind;          // NM_ICB_KIND_*
+    uint32_t grid[3];
+    uint32_t threads[3];    // per threadgroup
+    uint32_t imageblock[2];
+    BOOL barrier;
+};
 
 @interface NMV2IndirectCommandBuffer : NMV2Object <MTLIndirectCommandBuffer> {
 @public
     __weak id<MTLDevice> _device;
-    // The GPU's side: one NmIcbRecord per command. Its address is what an argument buffer holds.
+    // The GPU's side: an NmIcbHeader and one NmIcbRecord per command. The first record's address is what an argument buffer holds.
     NMV2Buffer *_records;
+    NMV2Buffer *_state;         // the NmIcbStates, once a shader of this process sets such things
+    NMV2Buffer *_blankRecords;  // as reset ones, for resets on the GPU
     std::vector<NMV2IcbCommand> _commands;
+    std::vector<NMV2IcbDispatch> _dispatches; // instead, for compute commands
+    BOOL _compute;
     BOOL _inheritBuffers;
     BOOL _inheritPipelineState;
+    uint32_t _stateBytes, _fragmentBuffersAt; // of an NmIcbState with its buffers; where in it the fragment stage's begin
     MTLResourceOptions _options;
     NMV2Lock _lock;
     // Command buffers whose shaders may write records and which have not completed.
     uint32_t _shaderWriters;
     const void *_lastShaderWriter;
-    BOOL _recordsAhead; // a shader may have written records that `_commands` does not have yet
+    BOOL _recordsAhead; // a shader may have written records that the CPU's side does not have yet
+    BOOL _resetByGPU;   // and commands were reset before it did: what the CPU has says nothing about them
+    BOOL _countedLate;  // in nm_v2_icb_late
+    std::atomic<uint32_t> _undrawn; // commands for draws the CPU knows no draw of
 }
 @property(copy, nullable) NSString *label;
+- (uint64_t)gpuAddress;
 - (NmIcbRecord *)_recordAtIndex:(NSUInteger)index;
+- (NSUInteger)_recordOffset:(NSUInteger)index;
 - (void)_noteShaderWritesFrom:(NMV2CommandBuffer *)commandBuffer;
 - (BOOL)_recordsAreAhead;
+- (BOOL)_needsShaderFor:(NSRange)range;
+- (void)_takeRecordsWithIdleGPU;
 - (void)_resetCommands:(NSRange)range;
+@end
+
+// Indirect command buffers a shader writes whose draws the CPU may have to see before it can encode them. While there are any, render
+// passes are collected in an NMV2LateRenderCommandEncoder, which puts the pass off until the shader has run if it executes one of them.
+static std::atomic<uint32_t> nm_v2_icb_late{0u};
+static std::atomic<bool> nm_v2_icb_gpu_ranges{false};   // execution ranges come from buffers in this process
+// Passes that execute indirect command buffers and are still collected to find out whether it is so: a pass that began to encode
+// cannot wait for the GPU any more. Collecting costs a little CPU; each new indirect command buffer starts the count again.
+static constexpr int32_t kNMV2IcbWatchedPasses = 64;
+static std::atomic<int32_t> nm_v2_icb_watched{0};
+static std::atomic<bool> nm_v2_icb_shader_state{false}; // it has shaders that set pipelines or buffers, or encode dispatches
+
+@interface NMV2IndirectComputeCommand : NMV2Object <MTLIndirectComputeCommand> {
+@public
+    NMV2IndirectCommandBuffer *_buffer;
+    NSUInteger _index;
+}
 @end
 
 @interface NMV2IndirectRenderCommand : NMV2Object <MTLIndirectRenderCommand> {
@@ -13263,6 +13316,7 @@ struct NMV2IcbCommand {
 }
 @end
 
+static BOOL nm_v2_icb_range_fits(NMV2Buffer *buffer, NSUInteger offset);
 static inline NMV2IndirectCommandBuffer *nm_v2_as_icb(__unsafe_unretained id obj) {
     static Class sCls = nil;
     if (__builtin_expect(!sCls, 0)) sCls = [NMV2IndirectCommandBuffer class];
@@ -13473,9 +13527,22 @@ struct NMV2SingleSampleResolveCopy {
     id<MTLDevice> _device;
     NSMutableArray<void (^)(NMV2RenderCommandEncoder *)> *_ops;
     BOOL _ended;
+    BOOL _late; // executes commands a shader is still to encode
+    std::vector<std::pair<NMV2Buffer *, NSUInteger>> _rangeSources; // buffers and offsets of execution ranges
+    NMV2Buffer *_ranges;    // where those are when the pass that was put off is encoded
+    NSMutableArray<NMV2IndirectCommandBuffer *> *_icbs; // it executes or its shaders write
 }
 @property(copy, nullable) NSString *label;
 - (void)_replayInto:(NMV2RenderCommandEncoder *)enc;
+@end
+
+// Collects a render pass that may execute commands a shader is still to encode. At its end the pass is encoded, or put off until the
+// shader has run.
+@interface NMV2LateRenderCommandEncoder : NMV2DeferredRenderCommandEncoder {
+@public
+    NMV2CommandBuffer *_cmdBuf;
+    MTLRenderPassDescriptor *_descriptor;
+}
 @end
 
 @interface NMV2ParallelRenderCommandEncoder : NMV2Object <MTLParallelRenderCommandEncoder> {
@@ -19881,7 +19948,8 @@ static NmEmitStatus nm_v2_pack_ubo_or_stage(NMV2CommandBuffer *cmdBuf,
             }
         }
     }
-    if (!neverWrittenFast && !writtenInSameCB && !needsDeferredStage && st && st->_dev && buf->_res.token_id != 0 && cmdBuf && cmdBuf->_queue) {
+    if (!neverWrittenFast && !writtenInSameCB && !needsDeferredStage && st && st->_dev && buf->_res.token_id != 0 && cmdBuf && cmdBuf->_queue &&
+        !cmdBuf->_late) { // with that, the GPU is idle and nothing later has been submitted
         // Collect strictly EARLIER CBs in exact Metal queue order:
         //   _currentExecutingCB -> _readyToSubmit (stopping at cmdBuf) -> _enqueuedOrder (stopping at cmdBuf).
         // This never falsely includes CBs enqueued AFTER `cmdBuf` (even if committed early!).
@@ -21192,6 +21260,7 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
         fn->_csNumWorkgroupsConstid = r.cs_num_workgroups_constid;
         fn->_csMaxWaves = r.max_waves;
         fn->_csHasBarrier = ((r.flags & NM_AIR_REFL_CS_HAS_BARRIER) != 0u);
+        if ((r.flags & NM_AIR_REFL_ENCODES_STATE) != 0u) nm_v2_icb_shader_state.store(true, std::memory_order_relaxed);
         fn->_usesSubgroups = ((r.flags & NM_AIR_REFL_USES_SUBGROUPS) != 0u);
 
         fn->_vfdVertexRegid = r.vs_vertex_id_regid;
@@ -23087,8 +23156,7 @@ static std::shared_ptr<NMV2ArgBufTable> nm_v2_build_argbuf_table_from_struct(MTL
 }
 
 - (void)setRenderPipelineState:(id<MTLRenderPipelineState>)pipeline atIndex:(NSUInteger)index {
-    (void)pipeline;
-    [self _writeHandle:0ULL expectedKind:kNMV2ArgBufVft atIndex:index];
+    [self _writeHandle:(pipeline ? [pipeline gpuResourceID]._impl : 0ULL) expectedKind:kNMV2ArgBufVft atIndex:index];
 }
 - (void)setRenderPipelineStates:(const id<MTLRenderPipelineState> __nullable [__nonnull])pipelines withRange:(NSRange)range {
     for (NSUInteger i = 0; i < range.length; ++i) {
@@ -23096,8 +23164,7 @@ static std::shared_ptr<NMV2ArgBufTable> nm_v2_build_argbuf_table_from_struct(MTL
     }
 }
 - (void)setComputePipelineState:(id<MTLComputePipelineState>)pipeline atIndex:(NSUInteger)index {
-    (void)pipeline;
-    [self _writeHandle:0ULL expectedKind:kNMV2ArgBufVft atIndex:index];
+    [self _writeHandle:(pipeline ? [pipeline gpuResourceID]._impl : 0ULL) expectedKind:kNMV2ArgBufVft atIndex:index];
 }
 - (void)setComputePipelineStates:(const id<MTLComputePipelineState> __nullable [__nonnull])pipelines withRange:(NSRange)range {
     for (NSUInteger i = 0; i < range.length; ++i) {
@@ -23106,7 +23173,7 @@ static std::shared_ptr<NMV2ArgBufTable> nm_v2_build_argbuf_table_from_struct(MTL
 }
 - (void)setIndirectCommandBuffer:(id<MTLIndirectCommandBuffer>)indirectCommandBuffer atIndex:(NSUInteger)index {
     NMV2IndirectCommandBuffer *icb = nm_v2_as_icb(indirectCommandBuffer);
-    [self _writeHandle:(icb ? icb->_records->_res.gpu_va : 0ULL) expectedKind:kNMV2ArgBufVft atIndex:index];
+    [self _writeHandle:(icb ? [icb gpuAddress] : 0ULL) expectedKind:kNMV2ArgBufVft atIndex:index];
 }
 - (void)setIndirectCommandBuffers:(const id<MTLIndirectCommandBuffer> __nullable [__nonnull])buffers withRange:(NSRange)range {
     for (NSUInteger i = 0; i < range.length; ++i) {
@@ -23773,16 +23840,86 @@ static NMV2VisibleFunctionTable *nm_v2_new_visible_function_table(id<MTLDevice> 
 }
 @end
 
+// What a shader's render_pipeline_state or compute_pipeline_state is: the number set_*_pipeline_state() puts into a command.
+static os_unfair_lock gNmPipelineHandleLock = OS_UNFAIR_LOCK_INIT;
+static NSMapTable<NSNumber *, id> *gNmPipelineHandles;
+static uint64_t nm_v2_pipeline_handle(id pipeline, std::atomic<uint64_t> &handle) {
+    uint64_t h = handle.load(std::memory_order_acquire);
+    if (h != 0ULL) return h;
+    static uint64_t sLast = 0ULL;
+    os_unfair_lock_lock(&gNmPipelineHandleLock);
+    h = handle.load(std::memory_order_relaxed);
+    if (h == 0ULL) {
+        if (!gNmPipelineHandles) gNmPipelineHandles = [NSMapTable strongToWeakObjectsMapTable];
+        h = ++sLast;
+        [gNmPipelineHandles setObject:pipeline forKey:@(h)];
+        handle.store(h, std::memory_order_release);
+    }
+    os_unfair_lock_unlock(&gNmPipelineHandleLock);
+    return h;
+}
+static id nm_v2_pipeline_of_handle(uint64_t handle, Class kind) {
+    os_unfair_lock_lock(&gNmPipelineHandleLock);
+    id pipeline = [gNmPipelineHandles objectForKey:@(handle)];
+    os_unfair_lock_unlock(&gNmPipelineHandleLock);
+    return [pipeline isKindOfClass:kind] ? pipeline : nil;
+}
+// The buffer an address a shader stored is in.
+static NMV2Buffer *nm_v2_buffer_at(NMV2DeviceState *st, uint64_t address, uint64_t *offset) {
+    NMV2Buffer *buffer = nil;
+    if (!st || address == 0ULL) return nil;
+    os_unfair_lock_lock(&st->_bufVaMapLock);
+    auto it = st->_bufVaMap.upper_bound(address);
+    for (uint32_t seen = 0u; !buffer && it != st->_bufVaMap.begin() && seen < 64u; ++seen) {
+        --it;
+        if (address < it->second.endVa) {
+            buffer = it->second.owner;
+            if (buffer) *offset = address - it->first;
+        }
+    }
+    os_unfair_lock_unlock(&st->_bufVaMapLock);
+    return buffer;
+}
+
 static void nm_v2_icb_log_once(uint32_t bit, const char *what) {
     static std::atomic<uint32_t> sTold{0u};
     if ((sTold.fetch_or(bit, std::memory_order_relaxed) & bit) != 0u) return;
     fprintf(stderr, "[NM-V2 pid=%d] indirect command buffer: %s\n", (int)getpid(), what);
 }
 
+static void nm_v2_icb_set_kind(NMV2IndirectCommandBuffer *icb, NMV2IcbCommand &command, uint32_t kind) {
+    if ((command.kind == NM_ICB_KIND_NONE) != (kind == NM_ICB_KIND_NONE)) {
+        icb->_undrawn.fetch_add(kind == NM_ICB_KIND_NONE ? 1u : UINT32_MAX, std::memory_order_relaxed);
+    }
+    command.kind = kind;
+}
+static void nm_v2_icb_bind(std::vector<NMV2IcbBinding> &bindings, NMV2Buffer *buffer, uint64_t offset, uint32_t stride, uint32_t index,
+                           BOOL fragment) {
+    auto it = std::find_if(bindings.begin(), bindings.end(), [&](const NMV2IcbBinding &b) { return b.index == index && b.fragment == fragment; });
+    if (!buffer) {
+        if (it != bindings.end()) bindings.erase(it);
+        return;
+    }
+    if (it == bindings.end()) it = bindings.insert(it, NMV2IcbBinding{});
+    *it = NMV2IcbBinding{buffer, offset, stride, (uint8_t)index, fragment};
+}
+static BOOL nm_v2_icb_range_fits(NMV2Buffer *buffer, NSUInteger offset) {
+    return buffer && (offset & 3u) == 0u && offset <= buffer->_length &&
+           buffer->_length - offset >= sizeof(MTLIndirectCommandBufferExecutionRange);
+}
+static void nm_v2_icb_set_memory(NMV2IcbDispatch &dispatch, uint32_t index, uint32_t length) {
+    for (auto &m : dispatch.memory) {
+        if (m.first != index) continue;
+        m.second = length;
+        return;
+    }
+    dispatch.memory.push_back({index, length});
+}
+
 @implementation NMV2IndirectCommandBuffer
 + (const char *)nmV2ReferenceIOGPUClassName { return "IOGPUMetalIndirectCommandBuffer"; }
 - (id<MTLDevice>)device { return _device; }
-- (NSUInteger)size { return _commands.size(); }
+- (NSUInteger)size { return _compute ? _dispatches.size() : _commands.size(); }
 - (NSUInteger)allocatedSize { return _records ? _records.allocatedSize : 0; }
 - (MTLResourceOptions)resourceOptions { return _options; }
 - (MTLStorageMode)storageMode {
@@ -23795,41 +23932,82 @@ static void nm_v2_icb_log_once(uint32_t bit, const char *what) {
     return (MTLHazardTrackingMode)((_options & MTLResourceHazardTrackingModeMask) >> MTLResourceHazardTrackingModeShift);
 }
 - (uint64_t)uniqueIdentifier { return _globalTraceObjectID; }
-- (uint64_t)gpuAddress { return _records ? _records->_res.gpu_va : 0ULL; }
-- (MTLResourceID)gpuResourceID { return MTLResourceID{_records ? _records->_res.gpu_va : 0ULL}; }
+- (uint64_t)gpuAddress { return _records ? _records->_res.gpu_va + NM_ICB_HEADER_BYTES : 0ULL; }
+- (MTLResourceID)gpuResourceID { return MTLResourceID{[self gpuAddress]}; }
 - (MTLPurgeableState)setPurgeableState:(MTLPurgeableState)state {
     (void)state;
     return MTLPurgeableStateNonVolatile; // never purged
 }
 - (NmIcbRecord *)_recordAtIndex:(NSUInteger)index {
-    NmIcbRecord *base = (NmIcbRecord *)[_records contents];
-    return (base && index < _commands.size()) ? base + index : nullptr;
+    uint8_t *base = (uint8_t *)[_records contents];
+    return (base && index < self.size) ? (NmIcbRecord *)(base + [self _recordOffset:index]) : nullptr;
 }
+- (NSUInteger)_recordOffset:(NSUInteger)index { return NM_ICB_HEADER_BYTES + index * sizeof(NmIcbRecord); }
 - (void)_resetCommands:(NSRange)range {
-    NmIcbRecord *base = (NmIcbRecord *)[_records contents];
-    const NSUInteger n = _commands.size();
-    if (!base || range.location >= n) return;
-    const NSUInteger end = range.location + MIN(range.length, n - range.location);
-    for (NSUInteger i = range.location; i < end; ++i) _commands[i] = NMV2IcbCommand{};
-    memset(base + range.location, 0, (end - range.location) * sizeof(NmIcbRecord));
+    const NSUInteger n = self.size;
+    NmIcbRecord *record = [self _recordAtIndex:range.location];
+    if (!record) return;
+    const NSUInteger count = MIN(range.length, n - range.location);
+    for (NSUInteger i = range.location; i < range.location + count; ++i) {
+        if (_compute) {
+            _dispatches[i] = NMV2IcbDispatch{};
+            continue;
+        }
+        nm_v2_icb_set_kind(self, _commands[i], NM_ICB_KIND_NONE);
+        _commands[i] = NMV2IcbCommand{};
+    }
+    memset(record, 0, count * sizeof(NmIcbRecord));
+    if (uint8_t *states = _state ? (uint8_t *)[_state contents] : nullptr) {
+        memset(states + range.location * _stateBytes, 0, count * _stateBytes);
+    }
 }
 - (void)resetWithRange:(NSRange)range { [self _resetCommands:range]; }
 - (id<MTLIndirectRenderCommand>)indirectRenderCommandAtIndex:(NSUInteger)commandIndex {
-    if (commandIndex >= _commands.size()) return nil;
+    if (_compute || commandIndex >= _commands.size()) return nil;
+    if (_recordsAhead) (void)[self _recordsAreAhead];
     NMV2IndirectRenderCommand *command = [[NMV2IndirectRenderCommand alloc] init];
     command->_buffer = self;
     command->_index = commandIndex;
     return command;
 }
 - (id<MTLIndirectComputeCommand>)indirectComputeCommandAtIndex:(NSUInteger)commandIndex {
-    (void)commandIndex; // newIndirectCommandBufferWithDescriptor: makes none with compute commands
-    return nil;
+    if (!_compute || commandIndex >= _dispatches.size()) return nil;
+    if (_recordsAhead) (void)[self _recordsAreAhead];
+    NMV2IndirectComputeCommand *command = [[NMV2IndirectComputeCommand alloc] init];
+    command->_buffer = self;
+    command->_index = commandIndex;
+    return command;
+}
+// A place for the pipelines and buffers shaders set.
+- (void)_makeState {
+    const NSUInteger bytes = self.size * _stateBytes;
+    id<MTLBuffer> state = [_device newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+    NmIcbHeader *header = (NmIcbHeader *)[_records contents];
+    if (![(id)state isKindOfClass:[NMV2Buffer class]] || ![state contents] || !header) {
+        nm_v2_icb_log_once(32u, "no memory for what shaders set in its commands");
+        return;
+    }
+    memset([state contents], 0, bytes);
+    _state = (NMV2Buffer *)state;
+    header->state = _state->_res.gpu_va;
+    header->state_bytes = _stateBytes;
+    header->fragment_buffers = _fragmentBuffersAt;
 }
 - (void)_noteShaderWritesFrom:(NMV2CommandBuffer *)commandBuffer {
     if (!commandBuffer) return;
+    if (commandBuffer->_late) { // the command buffer that put the pass off is noted
+        if (!commandBuffer->_lateIcbs) commandBuffer->_lateIcbs = [[NSMutableArray alloc] init];
+        [commandBuffer->_lateIcbs addObject:self];
+        return;
+    }
     const void *writer = (__bridge const void *)commandBuffer;
     NMV2_LOCK(self) {
+        if (!_state && nm_v2_icb_shader_state.load(std::memory_order_relaxed)) [self _makeState];
         _recordsAhead = YES;
+        if (!_countedLate && !_compute && (_state || _resetByGPU || _undrawn.load(std::memory_order_relaxed) != 0u)) {
+            _countedLate = YES;
+            nm_v2_icb_late.fetch_add(1u, std::memory_order_relaxed);
+        }
         if (_lastShaderWriter == writer) return;
         _lastShaderWriter = writer;
         ++_shaderWriters;
@@ -23839,43 +24017,121 @@ static void nm_v2_icb_log_once(uint32_t bit, const char *what) {
         NMV2_LOCK(self) {
             --self->_shaderWriters;
             if (self->_lastShaderWriter == writer) self->_lastShaderWriter = nullptr;
+            if (self->_shaderWriters == 0u && self->_countedLate) {
+                self->_countedLate = NO;
+                nm_v2_icb_late.fetch_sub(1u, std::memory_order_relaxed);
+            }
         }
     }];
 }
-// YES while a shader's commands exist only in the GPU's records: draw from those then. Once every
-// writer has completed, its commands are taken over and the answer is NO.
+// The bindings a shader set, over those the CPU did.
+- (void)_takeBuffers:(uint32_t)set from:(const NmIcbBuffer *)buffers into:(std::vector<NMV2IcbBinding> &)bindings fragment:(BOOL)fragment {
+    NMV2DeviceState *st = nm_v2_state(_device);
+    for (; set != 0u; set &= set - 1u) {
+        const uint32_t index = (uint32_t)__builtin_ctz(set);
+        const NmIcbBuffer &b = buffers[index];
+        uint64_t offset = 0ULL;
+        NMV2Buffer *buffer = nm_v2_buffer_at(st, b.address, &offset);
+        if (!buffer && b.address != 0ULL) nm_v2_icb_log_once(1u, "a shader gave a command an address that is in no buffer");
+        nm_v2_icb_bind(bindings, buffer, offset, b.stride, index, fragment);
+    }
+}
+// Takes the commands shaders encoded over to the CPU's side. No shader is writing them.
+- (void)_takeRecords {
+    NmIcbRecord *records = [self _recordAtIndex:0];
+    uint8_t *states = _state ? (uint8_t *)[_state contents] : nullptr;
+    if (!records) return;
+    for (NSUInteger i = 0, n = self.size; i < n; ++i) {
+        if (records[i].from_shader == 0u) continue;
+        const NmIcbRecord r = records[i];
+        records[i].from_shader = 0u;
+        records[i].reset = 0u;
+        NmIcbState *s = states ? (NmIcbState *)(states + i * _stateBytes) : nullptr;
+        const NmIcbBuffer *buffers = (const NmIcbBuffer *)(s + 1);
+        if (_compute) {
+            NMV2IcbDispatch &d = _dispatches[i];
+            if (r.reset) d = NMV2IcbDispatch{};
+            d.kind = r.kind;
+            memcpy(d.grid, r.args, sizeof(d.grid));
+            memcpy(d.threads, r.threads, sizeof(d.threads));
+            if (!s) continue;
+            if (s->pipeline) d.pipeline = nm_v2_pipeline_of_handle(s->pipeline, [NMV2ComputePipelineState class]);
+            [self _takeBuffers:s->buffers_set[0] from:buffers into:d.bindings fragment:NO];
+            if (s->barrier) d.barrier = (s->barrier == 1u);
+            for (uint32_t m = s->memory_set; m != 0u; m &= m - 1u) {
+                const uint32_t index = (uint32_t)__builtin_ctz(m);
+                nm_v2_icb_set_memory(d, index, s->memory[index]);
+            }
+        } else {
+            NMV2IcbCommand &c = _commands[i];
+            nm_v2_icb_set_kind(self, c, NM_ICB_KIND_NONE);
+            if (r.reset) c = NMV2IcbCommand{};
+            if (s) {
+                if (s->pipeline) c.pipeline = nm_v2_pipeline_of_handle(s->pipeline, [NMV2RenderPipelineState class]);
+                [self _takeBuffers:s->buffers_set[0] from:buffers into:c.bindings fragment:NO];
+                [self _takeBuffers:s->buffers_set[1] from:(const NmIcbBuffer *)((const uint8_t *)s + _fragmentBuffersAt) into:c.bindings fragment:YES];
+            }
+            uint32_t kind = r.kind;
+            c.primitive = r.primitive;
+            c.count = r.args[0];
+            c.instances = r.args[1];
+            if (kind == NM_ICB_KIND_DRAW) {
+                c.start = r.args[2];
+                c.baseVertex = 0;
+                c.baseInstance = r.args[3];
+            } else if (kind != NM_ICB_KIND_NONE) {
+                uint64_t offset = 0ULL;
+                NMV2Buffer *indices = nm_v2_buffer_at(nm_v2_state(_device), r.index_address, &offset);
+                if (indices) c.indexBuffer = indices;
+                c.start = indices ? offset : (uint64_t)r.args[2] * (kind == NM_ICB_KIND_INDEXED32 ? 4u : 2u);
+                c.baseVertex = (int32_t)r.args[3];
+                c.baseInstance = r.args[4];
+                if (!c.indexBuffer) {
+                    if (c.count != 0u) nm_v2_icb_log_once(1u, "a shader gave a command an address that is in no buffer");
+                    kind = NM_ICB_KIND_NONE;
+                }
+            }
+            nm_v2_icb_set_kind(self, c, kind);
+            if (!s) continue;
+        }
+        s->pipeline = 0ULL;
+        s->buffers_set[0] = s->buffers_set[1] = 0u;
+        s->barrier = s->memory_set = 0u;
+    }
+}
+// YES while a shader's commands exist only in the GPU's records. Once every writer has completed, its commands are taken over and the
+// answer is NO.
 - (BOOL)_recordsAreAhead {
     NMV2_LOCK(self) {
         if (!_recordsAhead) return NO;
         if (_shaderWriters != 0u) return YES;
         _recordsAhead = NO;
-        NmIcbRecord *base = (NmIcbRecord *)[_records contents];
-        if (!base) return NO;
-        for (size_t i = 0; i < _commands.size(); ++i) {
-            if (base[i].from_shader == 0u) continue;
-            const NmIcbRecord rec = base[i];
-            base[i].from_shader = 0u;
-            NMV2IcbCommand &c = _commands[i];
-            c.kind = rec.kind;
-            c.primitive = rec.primitive;
-            c.count = rec.args[0];
-            c.instances = rec.args[1];
-            if (rec.kind == NM_ICB_KIND_DRAW) {
-                c.start = rec.args[2];
-                c.baseVertex = 0;
-                c.baseInstance = rec.args[3];
-            } else if (rec.kind != NM_ICB_KIND_NONE) {
-                c.start = (uint64_t)rec.args[2] * (rec.kind == NM_ICB_KIND_INDEXED32 ? 4u : 2u);
-                c.baseVertex = (int32_t)rec.args[3];
-                c.baseInstance = rec.args[4];
-                if (!c.indexBuffer && c.count != 0u) {
-                    nm_v2_icb_log_once(1u, "a shader drew from an index buffer the CPU never gave the command; not drawn");
-                    c.kind = NM_ICB_KIND_NONE;
-                }
-            }
-        }
+        _resetByGPU = NO;
+        [self _takeRecords];
     }
     return NO;
+}
+// Whether these commands can be encoded only when the shader has run. Draws the CPU knows but for their arguments can be before: they
+// read those from the records.
+- (BOOL)_needsShaderFor:(NSRange)range {
+    if (![self _recordsAreAhead]) return NO;
+    if (_compute || _state || _resetByGPU) return YES;
+    if (_undrawn.load(std::memory_order_relaxed) == 0u) return NO;
+    for (NSUInteger i = range.location; i < _commands.size() && i - range.location < range.length; ++i) {
+        if (_commands[i].kind == NM_ICB_KIND_NONE) return YES;
+    }
+    return NO;
+}
+// In a pass that was put off: the shaders before it have run, those after it have not started.
+- (void)_takeRecordsWithIdleGPU {
+    NMV2_LOCK(self) {
+        if (!_recordsAhead) return;
+        [self _takeRecords];
+        if (_shaderWriters == 0u) _recordsAhead = _resetByGPU = NO;
+    }
+}
+- (void)dealloc {
+    if (_countedLate) nm_v2_icb_late.fetch_sub(1u, std::memory_order_relaxed);
 }
 @end
 
@@ -23885,36 +24141,22 @@ static void nm_v2_icb_log_once(uint32_t bit, const char *what) {
         _buffer->_commands[_index].pipeline = (NMV2RenderPipelineState *)pipelineState;
     }
 }
-- (void)_setBuffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset index:(NSUInteger)index fragment:(BOOL)fragment {
+- (void)_setBuffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset stride:(NSUInteger)stride index:(NSUInteger)index fragment:(BOOL)fragment {
     if (index >= kNMV2MaxComputeBufferSlots) return;
-    std::vector<NMV2IcbBinding> &bindings = _buffer->_commands[_index].bindings;
-    NMV2Buffer *b = [(id)buffer isKindOfClass:[NMV2Buffer class]] ? (NMV2Buffer *)buffer : nil;
-    for (auto it = bindings.begin(); it != bindings.end(); ++it) {
-        if (it->index != index || it->fragment != fragment) continue;
-        if (b) {
-            it->buffer = b;
-            it->offset = offset;
-        } else {
-            bindings.erase(it);
-        }
-        return;
-    }
-    if (b) bindings.push_back(NMV2IcbBinding{b, (uint64_t)offset, (uint8_t)index, fragment});
+    nm_v2_icb_bind(_buffer->_commands[_index].bindings, nm_v2_as_buffer(buffer), offset, stride > UINT32_MAX ? UINT32_MAX : (uint32_t)stride,
+                   (uint32_t)index, fragment);
 }
 - (void)setVertexBuffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index {
-    [self _setBuffer:buffer offset:offset index:index fragment:NO];
+    [self _setBuffer:buffer offset:offset stride:MTLAttributeStrideStatic index:index fragment:NO];
 }
 - (void)setVertexBuffer:(id<MTLBuffer>)buffer
                  offset:(NSUInteger)offset
         attributeStride:(NSUInteger)stride
                 atIndex:(NSUInteger)index {
-    if (stride != MTLAttributeStrideStatic) {
-        nm_v2_icb_log_once(2u, "a vertex buffer with an attribute stride of its own; the pipeline's stride is used");
-    }
-    [self _setBuffer:buffer offset:offset index:index fragment:NO];
+    [self _setBuffer:buffer offset:offset stride:stride index:index fragment:NO];
 }
 - (void)setFragmentBuffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index {
-    [self _setBuffer:buffer offset:offset index:index fragment:YES];
+    [self _setBuffer:buffer offset:offset stride:MTLAttributeStrideStatic index:index fragment:YES];
 }
 - (void)drawPrimitives:(MTLPrimitiveType)primitiveType
            vertexStart:(NSUInteger)vertexStart
@@ -23922,7 +24164,7 @@ static void nm_v2_icb_log_once(uint32_t bit, const char *what) {
          instanceCount:(NSUInteger)instanceCount
           baseInstance:(NSUInteger)baseInstance {
     NMV2IcbCommand &c = _buffer->_commands[_index];
-    c.kind = NM_ICB_KIND_DRAW;
+    nm_v2_icb_set_kind(_buffer, c, NM_ICB_KIND_DRAW);
     c.primitive = (uint32_t)primitiveType;
     c.count = (uint32_t)vertexCount;
     c.instances = (uint32_t)instanceCount;
@@ -23932,7 +24174,7 @@ static void nm_v2_icb_log_once(uint32_t bit, const char *what) {
     c.indexBuffer = nil;
     if (NmIcbRecord *rec = [_buffer _recordAtIndex:_index]) {
         *rec = NmIcbRecord{{c.count, c.instances, (uint32_t)vertexStart, c.baseInstance, 0u},
-                           NM_ICB_KIND_DRAW, c.primitive, 0u, 0ULL, 0ULL, {}};
+                           NM_ICB_KIND_DRAW, c.primitive, 0u, 0ULL, 0ULL, {}, 0u};
     }
 }
 - (void)drawIndexedPrimitives:(MTLPrimitiveType)primitiveType
@@ -23947,7 +24189,7 @@ static void nm_v2_icb_log_once(uint32_t bit, const char *what) {
     NMV2Buffer *ib = (NMV2Buffer *)indexBuffer;
     const BOOL index32 = (indexType == MTLIndexTypeUInt32);
     NMV2IcbCommand &c = _buffer->_commands[_index];
-    c.kind = index32 ? NM_ICB_KIND_INDEXED32 : NM_ICB_KIND_INDEXED16;
+    nm_v2_icb_set_kind(_buffer, c, index32 ? NM_ICB_KIND_INDEXED32 : NM_ICB_KIND_INDEXED16);
     c.primitive = (uint32_t)primitiveType;
     c.count = (uint32_t)indexCount;
     c.instances = (uint32_t)instanceCount;
@@ -23958,13 +24200,60 @@ static void nm_v2_icb_log_once(uint32_t bit, const char *what) {
     if (NmIcbRecord *rec = [_buffer _recordAtIndex:_index]) {
         *rec = NmIcbRecord{{c.count, c.instances, (uint32_t)(indexBufferOffset / (index32 ? 4u : 2u)),
                             (uint32_t)c.baseVertex, c.baseInstance},
-                           c.kind, c.primitive, 0u, ib->_res.gpu_va, 0ULL, {}};
+                           c.kind, c.primitive, 0u, ib->_res.gpu_va, 0ULL, {}, 0u};
     }
 }
 - (void)reset { [_buffer _resetCommands:NSMakeRange(_index, 1)]; }
 // Commands run in order here: a barrier between two of them has nothing to add.
 - (void)setBarrier {}
 - (void)clearBarrier {}
+@end
+
+@implementation NMV2IndirectComputeCommand
+- (void)setComputePipelineState:(id<MTLComputePipelineState>)pipelineState {
+    if ([(id)pipelineState isKindOfClass:[NMV2ComputePipelineState class]]) {
+        _buffer->_dispatches[_index].pipeline = (NMV2ComputePipelineState *)pipelineState;
+    }
+}
+- (void)setKernelBuffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index {
+    if (index >= kNMV2MaxComputeBufferSlots) return;
+    nm_v2_icb_bind(_buffer->_dispatches[_index].bindings, nm_v2_as_buffer(buffer), offset, UINT32_MAX, (uint32_t)index, NO);
+}
+- (void)setKernelBuffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset attributeStride:(NSUInteger)stride atIndex:(NSUInteger)index {
+    (void)stride; // stage-in data for kernels does not exist here
+    [self setKernelBuffer:buffer offset:offset atIndex:index];
+}
+- (void)_dispatch:(MTLSize)grid threads:(MTLSize)threads kind:(uint32_t)kind {
+    NMV2IcbDispatch &d = _buffer->_dispatches[_index];
+    d.kind = kind;
+    const MTLSize sizes[2] = {grid, threads};
+    for (uint32_t i = 0u; i < 2u; ++i) {
+        uint32_t *to = i ? d.threads : d.grid;
+        to[0] = (uint32_t)sizes[i].width;
+        to[1] = (uint32_t)sizes[i].height;
+        to[2] = (uint32_t)sizes[i].depth;
+    }
+    if (NmIcbRecord *rec = [_buffer _recordAtIndex:_index]) {
+        *rec = NmIcbRecord{{d.grid[0], d.grid[1], d.grid[2], 0u, 0u}, kind, 0u, 0u, 0ULL, 0ULL, {d.threads[0], d.threads[1], d.threads[2]}, 0u};
+    }
+}
+- (void)concurrentDispatchThreadgroups:(MTLSize)threadgroupsPerGrid threadsPerThreadgroup:(MTLSize)threadsPerThreadgroup {
+    [self _dispatch:threadgroupsPerGrid threads:threadsPerThreadgroup kind:NM_ICB_KIND_DISPATCH];
+}
+- (void)concurrentDispatchThreads:(MTLSize)threadsPerGrid threadsPerThreadgroup:(MTLSize)threadsPerThreadgroup {
+    [self _dispatch:threadsPerGrid threads:threadsPerThreadgroup kind:NM_ICB_KIND_DISPATCH_THREADS];
+}
+- (void)setThreadgroupMemoryLength:(NSUInteger)length atIndex:(NSUInteger)index {
+    if (index < kNMV2MaxComputeBufferSlots) nm_v2_icb_set_memory(_buffer->_dispatches[_index], (uint32_t)index, (uint32_t)MIN(length, UINT32_MAX));
+}
+- (void)setImageblockWidth:(NSUInteger)width height:(NSUInteger)height {
+    _buffer->_dispatches[_index].imageblock[0] = (uint32_t)width;
+    _buffer->_dispatches[_index].imageblock[1] = (uint32_t)height;
+}
+- (void)setStageInRegion:(MTLRegion)region { (void)region; }
+- (void)setBarrier { _buffer->_dispatches[_index].barrier = YES; }
+- (void)clearBarrier { _buffer->_dispatches[_index].barrier = NO; }
+- (void)reset { [_buffer _resetCommands:NSMakeRange(_index, 1)]; }
 @end
 
 @implementation NMV2ComputePipelineState
@@ -23991,7 +24280,7 @@ static void nm_v2_icb_log_once(uint32_t bit, const char *what) {
         size.height > (NSUIntegerMax-15u) / (size.width * _imageblockSampleBytes)) return NSUIntegerMax;
     return (size.width*size.height*_imageblockSampleBytes + 15u) & ~NSUInteger(15);
 }
-- (BOOL)supportIndirectCommandBuffers { return NO; }
+- (BOOL)supportIndirectCommandBuffers { return YES; }
 - (MTLShaderValidation)shaderValidation { return MTLShaderValidationDefault; }
 - (NSInteger)shaderValidationState { return 0; }
 - (NSInteger)textureWriteRoundingMode { return 0; }
@@ -23999,7 +24288,7 @@ static void nm_v2_icb_log_once(uint32_t bit, const char *what) {
 - (uint64_t)uniqueIdentifier { return _shaderRes.token_id ? _shaderRes.token_id : _globalTraceObjectID; }
 - (uint64_t)gpuHandle { return _shaderRes.gpu_va; }
 - (uint64_t)gpuAddress { return _shaderRes.gpu_va; }
-- (MTLResourceID)gpuResourceID { return MTLResourceID{_shaderRes.gpu_va}; }
+- (MTLResourceID)gpuResourceID { return MTLResourceID{nm_v2_pipeline_handle(self, _handle)}; }
 - (NSUInteger)resourceIndex { return 0; }
 - (id)reflection {
     NMV2ComputePipelineReflection *refl = [[NMV2ComputePipelineReflection alloc] init];
@@ -24302,7 +24591,7 @@ static void nm_v2_icb_log_once(uint32_t bit, const char *what) {
 - (uint64_t)uniqueIdentifier { return _vsRes.token_id ? _vsRes.token_id : _globalTraceObjectID; }
 - (uint64_t)gpuHandle { return _vsRes.gpu_va; }
 - (uint64_t)gpuAddress { return _vsRes.gpu_va; }
-- (MTLResourceID)gpuResourceID { return MTLResourceID{_vsRes.gpu_va}; }
+- (MTLResourceID)gpuResourceID { return MTLResourceID{nm_v2_pipeline_handle(self, _handle)}; }
 - (NSUInteger)resourceIndex { return 0; }
 - (id)reflection {
     NMV2RenderPipelineReflection *refl = [[NMV2RenderPipelineReflection alloc] init];
@@ -25694,7 +25983,7 @@ static constexpr NSUInteger kNMV2QueueOqScratchMaxIdle = 8u;
         [_queueCond unlock];
     }
 }
-- (id<MTLCommandBuffer>)commandBuffer {
+- (NMV2CommandBuffer *)_newCommandBuffer {
     NMV2DeviceState *st = nm_v2_state(_device);
     if (!st || !st->_dev) return nil;
     NMV2CommandBuffer *cb = [[NMV2CommandBuffer alloc] init];
@@ -25721,11 +26010,12 @@ static constexpr NSUInteger kNMV2QueueOqScratchMaxIdle = 8u;
     cb->_waitCond = [[NSCondition alloc] init];
     cb->_submitDoneAtomic.store(false, std::memory_order_relaxed);
     cb->_directWaitState.store(0u, std::memory_order_relaxed);
-    if (nm_v2_batch_create(st->_dev, &cb->_batch) != NM_V2_OK) {
-        return nil;
-    }
+    return nm_v2_batch_create(st->_dev, &cb->_batch) == NM_V2_OK ? cb : nil;
+}
+- (id<MTLCommandBuffer>)commandBuffer {
+    NMV2CommandBuffer *cb = [self _newCommandBuffer];
     const NMV2FramePacingAPI *fpApi = nullptr;
-    if (nm_v2_fp_tracking_active(&fpApi)) {
+    if (cb && nm_v2_fp_tracking_active(&fpApi)) {
         cb->_fpTracked = YES;
         fpApi->cbCreated(fpApi->svc, fpApi->selCreated, (__bridge void *)cb, nm_v2_uptime_sec());
     }
@@ -26476,19 +26766,7 @@ static NMV2VideoLease *nm_v2_create_video_lease(NSArray *objects) NS_RETURNS_RET
             if (anyExtIosWrite) _hasExternalIosurfaceWrite = YES;
         }
     }
-    if (anySurface) {
-        NMV2_LOCK(self) {
-            for (const NMV2CmdPhysAccess &a : accesses) {
-                // Not a shadow's: the driver copies it to the surface at the completion, with the surface locked.
-                if (a.shadowRoot != nil || a.range.iosurfaceId == 0u) continue;
-                auto same = std::find_if(_surfaceUses.begin(), _surfaceUses.end(), [&](const NmV2SurfaceUse &u) {
-                    return u.surface == a.range.iosurfaceId;
-                });
-                if (same == _surfaceUses.end()) _surfaceUses.push_back({a.range.iosurfaceId, a.isWrite ? 1u : 0u});
-                else if (a.isWrite) same->written = 1u;
-            }
-        }
-    }
+    if (anySurface) [self _noteSurfaceUses:accesses];
     // R13/R14-2 fast-path: when no access is a shadow root and the active batch has no shadow syncs,
     // Phases 0, 1, and 2 are guaranteed conflict-free -> single lock directly into Phase 3 with O(1)
     // 2-slot recent-hit cache and same-BO read range coalescing (eliminates O(N^2) Sodium IB scan!).
@@ -27790,7 +28068,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
 - (void)_executeCommitOnSubmitQueueWithCoalesced:(NSArray<NMV2CommandBuffer *> *)coalescedFollowers {
     NM_CPUPROF_SCOPE(kNmProfCommit);
     NSArray<NMV2PendingEventOp *> *waits = nil;
-    NSArray<NMV2CmdSegment *> *segs = nil;
+    NSMutableArray<NMV2CmdSegment *> *segs = nil;
     NSArray<NMV2ShadowSyncEntry *> *tailExplicitShadowSyncs = nil;
     NSArray<NMV2ShadowSyncEntry *> *mergedTailShadowSyncs = nil;
     NSArray<NMV2DeferredUboCopy *> *tailDeferredUboCopies = nil;
@@ -27817,7 +28095,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
         // Keep `_segments`, `_curBatchShadowSyncs`, and `_curBatchDirectAccesses` attached on
         // `self` until after waits and commit finish so concurrent `nm_v2_cb_has_write_to_buffer`
         // checks remain safe!
-        segs = [_segments copy];
+        segs = [_segments mutableCopy];
         tailExplicitShadowSyncs = (_curBatchShadowSyncs.count > 0) ? [_curBatchShadowSyncs copy] : nil;
         tailDeferredUboCopies = (_curBatchDeferredUboCopies.count > 0) ? [_curBatchDeferredUboCopies copy] : nil;
         tailDirectAccesses = _curBatchDirectAccesses;
@@ -28120,6 +28398,11 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
                             if (!_error) _error = cpuErr ?: nm_make_error(NM_V2_ERR_BACKEND, @"deferred CPU blit failed");
                         }
                         break;
+                    }
+                    if (NSArray<NMV2CmdSegment *> *late = _lateSegments) {
+                        _lateSegments = nil;
+                        [segs insertObjects:late atIndexes:[NSIndexSet indexSetWithIndexesInRange:NSMakeRange(segIdx + 1u, late.count)]];
+                        NMV2_LOCK(self) { hasDirectCaptureWrite = _hasDirectCaptureWrite; }
                     }
                 }
             }
@@ -28721,6 +29004,19 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
                 tailReservationsHeld:NO
                         tailCommitOk:tailCommitOk
                    tailDirectLeaseId:0ULL];
+        }
+    }
+}
+// The IOSurfaces it uses, for nm_v2_surface_uses_begin.
+- (void)_noteSurfaceUses:(const std::vector<NMV2CmdPhysAccess> &)accesses {
+    NMV2_LOCK(self) {
+        for (const NMV2CmdPhysAccess &a : accesses) {
+            const uint32_t surface = a.range.iosurfaceId;
+            // Not a shadow's: the driver copies it to the surface at the completion, with the surface locked.
+            if (a.shadowRoot != nil || surface == 0u) continue;
+            auto same = std::find_if(_surfaceUses.begin(), _surfaceUses.end(), [&](const NmV2SurfaceUse &u) { return u.surface == surface; });
+            if (same == _surfaceUses.end()) _surfaceUses.push_back({surface, a.isWrite ? 1u : 0u});
+            else if (a.isWrite) same->written = 1u;
         }
     }
 }
@@ -30272,6 +30568,134 @@ static void nm_v2_copy_promoted_linear_to_ubwc(NMV2CommandBuffer *cb,
 }
 
 - (id<MTLRenderCommandEncoder>)renderCommandEncoderWithDescriptor:(MTLRenderPassDescriptor *)desc {
+    if (__builtin_expect(!desc || !_batch || (nm_v2_icb_late.load(std::memory_order_relaxed) == 0u &&
+                                              nm_v2_icb_watched.load(std::memory_order_relaxed) <= 0 &&
+                                              !nm_v2_icb_gpu_ranges.load(std::memory_order_relaxed)), 1)) {
+        return [self _renderCommandEncoderNow:desc];
+    }
+    NMV2LateRenderCommandEncoder *encoder = [[NMV2LateRenderCommandEncoder alloc] init];
+    encoder->_device = _device;
+    encoder->_ops = [[NSMutableArray alloc] init];
+    encoder->_cmdBuf = self;
+    encoder->_descriptor = [desc copy];
+    [self _beginActiveParallelEncoder];
+    return (id<MTLRenderCommandEncoder>)encoder;
+}
+// Encodes a pass from what its encoders have collected: now, or once the shaders before it have run if it executes commands of theirs.
+- (void)_encodePass:(MTLRenderPassDescriptor *)desc from:(NSArray<NMV2DeferredRenderCommandEncoder *> *)encoders {
+    BOOL late = NO;
+    BOOL executes = NO;
+    for (NMV2DeferredRenderCommandEncoder *e in encoders) {
+        late = late || e->_late;
+        executes = executes || e->_icbs.count != 0u;
+    }
+    if (executes && nm_v2_icb_watched.load(std::memory_order_relaxed) > 0) {
+        nm_v2_icb_watched.fetch_sub(1, std::memory_order_relaxed);
+    }
+    void (^encode)(NMV2CommandBuffer *) = ^(NMV2CommandBuffer *commandBuffer) {
+        NMV2RenderCommandEncoder *encoder = (NMV2RenderCommandEncoder *)[commandBuffer _renderCommandEncoderNow:desc];
+        if (!encoder) return;
+        BOOL first = YES;
+        for (NMV2DeferredRenderCommandEncoder *e in encoders) {
+            if (!first) [encoder _resetSubEncoderState];
+            first = NO;
+            [e _replayInto:encoder];
+        }
+        [encoder endEncoding];
+    };
+    if (!late) {
+        encode(self);
+        return;
+    }
+    for (NMV2DeferredRenderCommandEncoder *e in encoders) {
+        if (!e->_rangeSources.empty()) e->_ranges = [self _copyRanges:e->_rangeSources];
+        // What they execute stays the GPU's until this command buffer completes.
+        for (NMV2IndirectCommandBuffer *icb in e->_icbs) [icb _noteShaderWritesFrom:self];
+    }
+    std::vector<NMV2CmdPhysAccess> attachments;
+    const auto add = [&](MTLRenderPassAttachmentDescriptor *a) {
+        for (id<MTLTexture> t : {a.texture, a.resolveTexture}) {
+            NMV2Texture *target = nm_v2_as_texture(t);
+            NMV2Texture *companion = target && target->_xr10FP16 ? nm_v2_xr10_companion(target) : nil;
+            nm_v2_append_texture_accesses(attachments, companion ? companion->_xr10Codes : target, YES);
+        }
+    };
+    for (NSUInteger i = 0; i < 8u; ++i) add(desc.colorAttachments[i]);
+    add(desc.depthAttachment);
+    add(desc.stencilAttachment);
+    [self _noteSurfaceUses:attachments];
+    [self _appendLate:encode];
+}
+// Where the execution ranges in these buffers are once the GPU has copied them.
+- (NMV2Buffer *)_copyRanges:(const std::vector<std::pair<NMV2Buffer *, NSUInteger>> &)sources {
+    const NSUInteger bytes = sizeof(MTLIndirectCommandBufferExecutionRange);
+    id<MTLBuffer> ranges = [_device newBufferWithLength:sources.size() * bytes options:MTLResourceStorageModeShared];
+    id<MTLBlitCommandEncoder> blit = ranges ? [self blitCommandEncoder] : nil;
+    for (size_t i = 0; blit && i < sources.size(); ++i) {
+        [blit copyFromBuffer:sources[i].first sourceOffset:sources[i].second toBuffer:ranges destinationOffset:i * bytes size:bytes];
+    }
+    [blit endEncoding];
+    return nm_v2_as_buffer(ranges);
+}
+// Puts something off until everything before it has run on the GPU: a step of the submission, which encodes it into a command buffer
+// of its own and submits that next. It costs a wait for the GPU.
+- (void)_appendLate:(void (^)(NMV2CommandBuffer *late))encode {
+    if (_xr10Stores.count) [self _encodeXR10:_xr10Stores decode:NO];
+    __unsafe_unretained NMV2CommandBuffer *me = self; // which holds the step
+    [self _appendDeferredCpuBlit:^BOOL(NMV2DeviceState *st, uint64_t lease, NSError **outErr) {
+        (void)lease;
+        return [me _encodeLate:encode state:st error:outErr];
+    }];
+    _hasGpuCommands = YES;
+}
+- (BOOL)_encodeLate:(void (^)(NMV2CommandBuffer *late))encode state:(NMV2DeviceState *)st error:(NSError **)outErr {
+    NMV2CommandBuffer *late = [_queue _newCommandBuffer];
+    if (!late) {
+        if (outErr) *outErr = nm_make_error(NM_V2_ERR_BACKEND, @"no command buffer for commands a shader encoded");
+        return NO;
+    }
+    late->_late = YES;
+    NMV2_LOCK(self) {
+        for (NSArray<id<MTLAllocation>> *allocations in _residencySnapshots) nm_v2_apply_residency_allocs_to_batch(late->_batch, allocations);
+        late->_residencySnapshots = [_residencySnapshots mutableCopy];
+    }
+    encode(late);
+    NMV2CommandBuffer *before = [late _finishXR10];
+    [late _emitPendingGpuRotPresents];
+    NSMutableArray<NMV2CmdSegment *> *segments = [[NSMutableArray alloc] init];
+    std::vector<NmV2ResourceInfo> dirty;
+    for (int i = before ? 0 : 1; i < 2; ++i) {
+        NMV2CommandBuffer *cb = i ? late : before;
+        [cb _runCommitTimeUboCopies];
+        nm_v2_surface_uses_begin(cb, st->_dev);
+        nm_v2_surface_uses_await_writers(cb, st->_dev);
+        (void)[cb _sealCurrentBatchSegment];
+        if (cb->_error) {
+            if (outErr) *outErr = cb->_error;
+            return NO;
+        }
+        if (cb->_segments) [segments addObjectsFromArray:cb->_segments];
+        dirty.insert(dirty.end(), cb->_sharedArenaDirtyBos.begin(), cb->_sharedArenaDirtyBos.end());
+        cb->_sharedArenaDirtyBos.clear();
+        // It is this command buffer's completion that frees what they use, and gives it back to the pools.
+        NMV2_LOCK(self) {
+            [_retainedObjects addObjectsFromArray:cb->_retainedObjects];
+            [_retainedObjects addObject:cb];
+            if (cb->_hasDirectCaptureWrite) _hasDirectCaptureWrite = YES;
+            if (cb->_hasExternalIosurfaceWrite) _hasExternalIosurfaceWrite = YES;
+            if (!_oqScratchBo) {
+                _oqScratchBo = cb->_oqScratchBo;
+                cb->_oqScratchBo = nil;
+            }
+        }
+        _diagDrawCount += cb->_diagDrawCount;
+        _diagDispatchCount += cb->_diagDispatchCount;
+    }
+    if (!dirty.empty()) nm_v2_resources_mark_cpu_written_batch(st->_dev, dirty.data(), dirty.size());
+    _lateSegments = segments;
+    return YES;
+}
+- (id<MTLRenderCommandEncoder>)_renderCommandEncoderNow:(MTLRenderPassDescriptor *)desc {
     NM_CPUPROF_SCOPE(kNmProfRenderEnc);
     if (!desc || !_batch) {
         NMV2_LOCK(self) {
@@ -31647,44 +32071,77 @@ static NSMutableArray<NMV2IoSurfaceShadowRoot *> *nm_v2_collect_cpu_blit_shadow_
 - (void)invalidateCompressedTexture:(id<MTLTexture>)texture slice:(NSUInteger)slice level:(NSUInteger)level {
     (void)texture; (void)slice; (void)level;
 }
-// Indirect command buffers: the CPU's side changes when the command is encoded, since that is what
-// executeCommandsInBuffer: reads; the records a shader wrote follow on the GPU.
+// Indirect command buffers: the CPU's side changes when the command is encoded, since that is what executeCommandsInBuffer: reads,
+// unless a shader's commands are still to come: then the GPU does it, in its turn.
 - (void)resetCommandsInBuffer:(id<MTLIndirectCommandBuffer>)buffer withRange:(NSRange)range {
     NMV2IndirectCommandBuffer *icb = nm_v2_as_icb(buffer);
-    if (!icb || !_cmdBuf || range.location >= icb->_commands.size()) return;
-    const NSUInteger n = MIN(range.length, icb->_commands.size() - range.location);
-    if (n != 0u && [icb _recordsAreAhead]) {
-        [self fillBuffer:icb->_records
-                   range:NSMakeRange(range.location * sizeof(NmIcbRecord), n * sizeof(NmIcbRecord))
-                   value:0];
-        [icb _noteShaderWritesFrom:_cmdBuf];
+    if (!icb || !_cmdBuf || range.location >= icb.size) return;
+    const NSUInteger n = MIN(range.length, icb.size - range.location);
+    if (n == 0u) return;
+    if (![icb _recordsAreAhead]) {
+        [icb _resetCommands:NSMakeRange(range.location, n)];
+        return;
     }
-    [icb _resetCommands:NSMakeRange(range.location, n)];
+    if (!icb->_blankRecords) {
+        id<MTLBuffer> blank = [_cmdBuf->_device newBufferWithLength:icb.size * sizeof(NmIcbRecord) options:MTLResourceStorageModeShared];
+        NmIcbRecord *records = (NmIcbRecord *)[blank contents];
+        if (!records) return;
+        for (NSUInteger i = 0; i < icb.size; ++i) {
+            records[i] = NmIcbRecord{};
+            records[i].from_shader = records[i].reset = 1u;
+        }
+        icb->_blankRecords = (NMV2Buffer *)blank;
+    }
+    [self copyFromBuffer:icb->_blankRecords
+            sourceOffset:0
+                toBuffer:icb->_records
+       destinationOffset:[icb _recordOffset:range.location]
+                    size:n * sizeof(NmIcbRecord)];
+    if (icb->_state) [self fillBuffer:icb->_state range:NSMakeRange(range.location * icb->_stateBytes, n * icb->_stateBytes) value:0];
+    icb->_resetByGPU = YES;
+    [icb _noteShaderWritesFrom:_cmdBuf];
 }
 - (void)copyIndirectCommandBuffer:(id<MTLIndirectCommandBuffer>)source
                       sourceRange:(NSRange)sourceRange
                       destination:(id<MTLIndirectCommandBuffer>)destination
                  destinationIndex:(NSUInteger)destinationIndex {
     NMV2IndirectCommandBuffer *src = nm_v2_as_icb(source), *dst = nm_v2_as_icb(destination);
-    if (!src || !dst || !_cmdBuf || sourceRange.location >= src->_commands.size() ||
-        destinationIndex >= dst->_commands.size()) return;
-    const NSUInteger n = MIN(MIN(sourceRange.length, src->_commands.size() - sourceRange.location),
-                             dst->_commands.size() - destinationIndex);
+    if (!src || !dst || !_cmdBuf || src->_compute != dst->_compute || sourceRange.location >= src.size || destinationIndex >= dst.size) return;
+    const NSUInteger n = MIN(MIN(sourceRange.length, src.size - sourceRange.location), dst.size - destinationIndex);
     if (n == 0u) return;
     const BOOL ahead = [src _recordsAreAhead];
     NmIcbRecord *from = [src _recordAtIndex:sourceRange.location], *to = [dst _recordAtIndex:destinationIndex];
     if (!from || !to) return;
     memmove(to, from, n * sizeof(NmIcbRecord));
-    std::vector<NMV2IcbCommand> commands(src->_commands.begin() + (ptrdiff_t)sourceRange.location,
-                                         src->_commands.begin() + (ptrdiff_t)(sourceRange.location + n));
-    std::move(commands.begin(), commands.end(), dst->_commands.begin() + (ptrdiff_t)destinationIndex);
+    const ptrdiff_t first = (ptrdiff_t)sourceRange.location;
+    if (src->_compute) {
+        std::vector<NMV2IcbDispatch> commands(src->_dispatches.begin() + first, src->_dispatches.begin() + first + (ptrdiff_t)n);
+        std::move(commands.begin(), commands.end(), dst->_dispatches.begin() + (ptrdiff_t)destinationIndex);
+    } else {
+        std::vector<NMV2IcbCommand> commands(src->_commands.begin() + first, src->_commands.begin() + first + (ptrdiff_t)n);
+        for (NSUInteger i = 0; i < n; ++i) {
+            NMV2IcbCommand &c = dst->_commands[destinationIndex + i];
+            nm_v2_icb_set_kind(dst, c, commands[i].kind);
+            c = std::move(commands[i]);
+        }
+    }
     if (ahead) {
         [self copyFromBuffer:src->_records
-                sourceOffset:sourceRange.location * sizeof(NmIcbRecord)
+                sourceOffset:[src _recordOffset:sourceRange.location]
                     toBuffer:dst->_records
-           destinationOffset:destinationIndex * sizeof(NmIcbRecord)
+           destinationOffset:[dst _recordOffset:destinationIndex]
                         size:n * sizeof(NmIcbRecord)];
+        if (src->_resetByGPU) dst->_resetByGPU = YES;
         [dst _noteShaderWritesFrom:_cmdBuf];
+        if (src->_state && dst->_state && src->_stateBytes == dst->_stateBytes && src->_fragmentBuffersAt == dst->_fragmentBuffersAt) {
+            [self copyFromBuffer:src->_state
+                    sourceOffset:sourceRange.location * src->_stateBytes
+                        toBuffer:dst->_state
+               destinationOffset:destinationIndex * dst->_stateBytes
+                            size:n * src->_stateBytes];
+        } else if (src->_state) {
+            nm_v2_icb_log_once(64u, "copied to one for other buffer counts: what shaders set in the commands stays behind");
+        }
     }
 }
 - (void)optimizeIndirectCommandBuffer:(id<MTLIndirectCommandBuffer>)indirectCommandBuffer withRange:(NSRange)range {
@@ -35103,6 +35560,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
         nm_v2_cb_retain_fast(_cmdBuf, icb);
         if ((usage & MTLResourceUsageWrite) != 0) [icb _noteShaderWritesFrom:_cmdBuf];
         [self useResource:icb->_records usage:usage];
+        if (icb->_state) [self useResource:icb->_state usage:usage];
         return;
     }
     const BOOL isWriteBool = ((usage & MTLResourceUsageWrite) != 0) && !nm_v2_resource_is_gpu_ro(resource);
@@ -36566,6 +37024,98 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
                      indirectBuffer:nil
                      indirectOffset:0
               threadsPerThreadgroup:threadsPerThreadgroup];
+}
+// An encoder with this one's state, for indirect commands: theirs does not come back here.
+- (NMV2ComputeCommandEncoder *)_encoderForCommands {
+    NMV2ComputeCommandEncoder *e = [[NMV2ComputeCommandEncoder alloc] init];
+    e->_dispatchType = _dispatchType;
+    e->_unspecializedPipeline = _unspecializedPipeline;
+    e->_pipeline = _pipeline;
+    e->_lastSpecTpgW = _lastSpecTpgW;
+    e->_lastSpecTpgH = _lastSpecTpgH;
+    e->_lastSpecTpgD = _lastSpecTpgD;
+    e->_imageblockWidth = _imageblockWidth;
+    e->_imageblockHeight = _imageblockHeight;
+    e->_csBufMask = _csBufMask;
+    e->_csDirtyBufMask = _csBufMask | _csDirtyBufMask;
+    e->_csTexMaskLo = _csTexMaskLo;
+    e->_csTexMaskHi = _csTexMaskHi;
+    e->_csSampMask = _csSampMask;
+    e->_csVftMask = _csVftMask;
+    for (uint32_t i = 0; i < kNMV2MaxComputeBufferSlots; ++i) {
+        e->_threadgroupMemLengths[i] = _threadgroupMemLengths[i];
+        e->_boundBuffers[i] = _boundBuffers[i];
+        e->_boundTransientBuffers[i] = _boundTransientBuffers[i];
+        e->_boundOffsets[i] = _boundOffsets[i];
+        e->_boundSizes[i] = _boundSizes[i];
+        e->_boundVFTs[i] = _boundVFTs[i];
+        e->_boundInlineBytes[i] = _boundInlineBytes[i];
+    }
+    for (uint32_t i = 0; i < kNMV2MaxTextureSlots; ++i) e->_boundTextures[i] = _boundTextures[i];
+    for (uint32_t i = 0; i < kNMV2MaxSamplerSlots; ++i) e->_boundSamplers[i] = _boundSamplers[i];
+    e->_declaredResources = [_declaredResources mutableCopy];
+    e->_declaredHeaps = [_declaredHeaps mutableCopy];
+    return e;
+}
+- (void)_beginIn:(NMV2CommandBuffer *)commandBuffer {
+    _cmdBuf = commandBuffer;
+    [self _resetComputeBatchStateOnSplit];
+    [self _replayDeclaredResourcesToCurrentBatch];
+}
+- (void)_executeCommandsOf:(NMV2IndirectCommandBuffer *)icb range:(NSRange)range {
+    for (NSUInteger i = range.location; i < icb->_dispatches.size() && i - range.location < range.length; ++i) {
+        const NMV2IcbDispatch &d = icb->_dispatches[i];
+        if (d.kind == NM_ICB_KIND_NONE) continue;
+        if (!icb->_inheritPipelineState) {
+            if (!d.pipeline) continue;
+            [self setComputePipelineState:d.pipeline];
+        }
+        if (!icb->_inheritBuffers) {
+            for (const NMV2IcbBinding &b : d.bindings) [self setBuffer:b.buffer offset:(NSUInteger)b.offset atIndex:b.index];
+        }
+        for (const auto &m : d.memory) [self setThreadgroupMemoryLength:m.second atIndex:m.first];
+        if (d.imageblock[0] != 0u) [self setImageblockWidth:d.imageblock[0] height:d.imageblock[1]];
+        if (d.barrier) [self memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
+        const MTLSize grid = MTLSizeMake(d.grid[0], d.grid[1], d.grid[2]), threads = MTLSizeMake(d.threads[0], d.threads[1], d.threads[2]);
+        if (!grid.width || !grid.height || !grid.depth || !threads.width || !threads.height || !threads.depth) continue;
+        if (d.kind == NM_ICB_KIND_DISPATCH) [self dispatchThreadgroups:grid threadsPerThreadgroup:threads];
+        else [self dispatchThreads:grid threadsPerThreadgroup:threads];
+    }
+}
+// `ranges`: where the range is once the GPU has got there, instead of `range`.
+- (void)_execute:(NMV2IndirectCommandBuffer *)icb range:(NSRange)range ranges:(NMV2Buffer *)ranges late:(BOOL)late {
+    nm_v2_cb_retain_fast(_cmdBuf, icb);
+    NMV2ComputeCommandEncoder *encoder = [self _encoderForCommands];
+    if (late) {
+        [icb _noteShaderWritesFrom:_cmdBuf]; // its commands stay the GPU's until this command buffer completes
+        [_cmdBuf _appendLate:^(NMV2CommandBuffer *commandBuffer) {
+            [icb _takeRecordsWithIdleGPU];
+            const auto *r = (const MTLIndirectCommandBufferExecutionRange *)[ranges contents];
+            [encoder _beginIn:commandBuffer];
+            [encoder _executeCommandsOf:icb range:r ? NSMakeRange(r->location, r->length) : range];
+            [encoder endEncoding];
+        }];
+    } else {
+        [encoder _beginIn:_cmdBuf];
+        [encoder _executeCommandsOf:icb range:range];
+    }
+    [self _beginIn:_cmdBuf]; // in a new batch, or after other state
+}
+- (void)executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)indirectCommandBuffer withRange:(NSRange)executionRange {
+    NMV2IndirectCommandBuffer *icb = nm_v2_as_icb(indirectCommandBuffer);
+    if (!_cmdBuf || !_cmdBuf->_batch || !icb || !icb->_compute || executionRange.location >= icb.size) return;
+    [self _execute:icb range:executionRange ranges:nil late:[icb _needsShaderFor:executionRange]];
+}
+- (void)executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)indirectCommandBuffer
+                 indirectBuffer:(id<MTLBuffer>)indirectRangeBuffer
+           indirectBufferOffset:(NSUInteger)indirectBufferOffset {
+    NMV2IndirectCommandBuffer *icb = nm_v2_as_icb(indirectCommandBuffer);
+    NMV2Buffer *b = nm_v2_as_buffer(indirectRangeBuffer);
+    if (!_cmdBuf || !_cmdBuf->_batch || !icb || !icb->_compute || !nm_v2_icb_range_fits(b, indirectBufferOffset)) return;
+    [self memoryBarrierWithScope:MTLBarrierScopeBuffers];
+    if (NMV2Buffer *ranges = [_cmdBuf _copyRanges:{{b, indirectBufferOffset}}]) {
+        [self _execute:icb range:NSMakeRange(0, 0) ranges:ranges late:YES];
+    }
 }
 - (void)dispatchThreadgroupsWithIndirectBuffer:(id<MTLBuffer>)indirectBuffer
                           indirectBufferOffset:(NSUInteger)indirectBufferOffset
@@ -39423,10 +39973,12 @@ regularIndexed:
                       withRange:(NSRange)executionRange {
     if (_ended || !_slots || !_cmdBuf || !_cmdBuf->_batch) return;
     NMV2IndirectCommandBuffer *icb = nm_v2_as_icb(indirectCommandBuffer);
-    if (!icb || executionRange.location >= icb->_commands.size()) return;
+    if (!icb || executionRange.location >= icb->_commands.size()) return; // it has none when it is for dispatches
     const NSUInteger end = executionRange.location +
         MIN(executionRange.length, icb->_commands.size() - executionRange.location);
-    const BOOL fromRecords = [icb _recordsAreAhead];
+    if (_cmdBuf->_late) [icb _takeRecordsWithIdleGPU];
+    const BOOL fromRecords = _cmdBuf->_late ? [_cmdBuf->_lateIcbs indexOfObjectIdenticalTo:icb] != NSNotFound && _cmdBuf->_lateIcbs
+                                            : [icb _recordsAreAhead];
     nm_v2_cb_retain_fast(_cmdBuf, icb);
     // The commands' pipeline states and buffers are theirs: the encoder's come back afterwards.
     __unsafe_unretained NMV2RenderPipelineState *const ownPipeline = _pipeline;
@@ -39434,6 +39986,7 @@ regularIndexed:
         __unsafe_unretained NMV2Buffer *buffer;
         __unsafe_unretained NMV2TransientBO *transient;
         uint64_t offset, size;
+        uint32_t stride;
     };
     SavedBinding savedVs[kNMV2MaxComputeBufferSlots], savedFs[kNMV2MaxComputeBufferSlots];
     uint32_t touchedVs = 0u, touchedFs = 0u;
@@ -39441,7 +39994,7 @@ regularIndexed:
         const NMV2IcbCommand &c = icb->_commands[i];
         if (c.kind == NM_ICB_KIND_NONE) {
             if (fromRecords) {
-                nm_v2_icb_log_once(4u, "a command only a shader encoded is drawn once its command buffer has completed");
+                nm_v2_icb_log_once(4u, "a command only a shader encoded is left out of a pass that began before anything said so");
             }
             continue;
         }
@@ -39457,16 +40010,18 @@ regularIndexed:
                     if ((touchedFs & bit) == 0u) {
                         touchedFs |= bit;
                         savedFs[b.index] = {_slots->fragmentBuffers[b.index], _slots->fragmentTransientBuffers[b.index],
-                                            _slots->fragmentOffsets[b.index], _slots->fragmentSizes[b.index]};
+                                            _slots->fragmentOffsets[b.index], _slots->fragmentSizes[b.index], 0u};
                     }
                     [self setFragmentBuffer:b.buffer offset:(NSUInteger)b.offset atIndex:b.index];
                 } else {
                     if ((touchedVs & bit) == 0u) {
                         touchedVs |= bit;
                         savedVs[b.index] = {_slots->vertexBuffers[b.index], _slots->vertexTransientBuffers[b.index],
-                                            _slots->vertexOffsets[b.index], _slots->vertexSizes[b.index]};
+                                            _slots->vertexOffsets[b.index], _slots->vertexSizes[b.index],
+                                            _slots->vertexAttributeStrides[b.index]};
                     }
                     [self setVertexBuffer:b.buffer offset:(NSUInteger)b.offset atIndex:b.index];
+                    if (b.stride != UINT32_MAX) [self _setVertexAttributeStride:b.stride atIndex:b.index];
                 }
             }
         }
@@ -39475,7 +40030,7 @@ regularIndexed:
             if (fromRecords) {
                 [self drawPrimitives:prim
                       indirectBuffer:icb->_records
-                indirectBufferOffset:i * sizeof(NmIcbRecord)];
+                indirectBufferOffset:[icb _recordOffset:i]];
             } else {
                 [self drawPrimitives:prim
                          vertexStart:(NSUInteger)c.start
@@ -39491,7 +40046,7 @@ regularIndexed:
                                 indexBuffer:c.indexBuffer
                           indexBufferOffset:0
                              indirectBuffer:icb->_records
-                       indirectBufferOffset:i * sizeof(NmIcbRecord)];
+                       indirectBufferOffset:[icb _recordOffset:i]];
             } else {
                 [self drawIndexedPrimitives:prim
                                  indexCount:c.count
@@ -39510,6 +40065,9 @@ regularIndexed:
     for (uint32_t m = touchedVs; m != 0u; m &= m - 1u) {
         const uint32_t i = (uint32_t)__builtin_ctz(m), bit = 1u << i;
         const SavedBinding &old = savedVs[i];
+        if (_slots->vertexAttributeStrides[i] != old.stride) {
+            [self _setVertexAttributeStride:old.stride ? old.stride : kNMV2BufferLayoutStrideDynamic atIndex:i];
+        }
         if (_slots->vertexBuffers[i] == old.buffer && _slots->vertexTransientBuffers[i] == old.transient &&
             _slots->vertexOffsets[i] == old.offset && _slots->vertexSizes[i] == old.size) continue;
         _slots->vertexBuffers[i] = old.buffer;
@@ -39538,12 +40096,13 @@ regularIndexed:
 - (void)executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)indirectCommandBuffer
                  indirectBuffer:(id<MTLBuffer>)indirectRangeBuffer
            indirectBufferOffset:(NSUInteger)indirectBufferOffset {
-    // The range is read now: right for one the CPU wrote, not for one an earlier shader is to write.
+    // Only in the one pass that is the first to use a range from a buffer long after the process's last new indirect command buffer
+    // (nm_v2_icb_watched): the others wait for the GPU to know the range (NMV2LateRenderCommandEncoder).
     NMV2Buffer *b = nm_v2_as_buffer(indirectRangeBuffer);
-    const uint8_t *bytes = b ? (const uint8_t *)[b contents] : nullptr;
-    if (!bytes || (indirectBufferOffset & 3u) != 0u || indirectBufferOffset > b->_length ||
-        b->_length - indirectBufferOffset < sizeof(MTLIndirectCommandBufferExecutionRange)) return;
-    nm_v2_icb_log_once(8u, "an execution range from a buffer is read when the command is encoded");
+    nm_v2_icb_gpu_ranges.store(true, std::memory_order_relaxed);
+    const uint8_t *bytes = nm_v2_icb_range_fits(b, indirectBufferOffset) ? (const uint8_t *)[b contents] : nullptr;
+    if (!bytes) return;
+    nm_v2_icb_log_once(8u, "the first execution range from a buffer is read as the pass is encoded");
     MTLIndirectCommandBufferExecutionRange range;
     memcpy(&range, bytes + indirectBufferOffset, sizeof(range));
     [self executeCommandsInBuffer:indirectCommandBuffer withRange:NSMakeRange(range.location, range.length)];
@@ -39555,6 +40114,7 @@ regularIndexed:
         nm_v2_cb_retain_fast(_cmdBuf, icb);
         if ((usage & MTLResourceUsageWrite) != 0) [icb _noteShaderWritesFrom:_cmdBuf];
         [self useResource:icb->_records usage:usage stages:stages];
+        if (icb->_state) [self useResource:icb->_state usage:usage stages:stages];
         return;
     }
     if (_pendingIndexedDrawCount > 0u && ![self _flushPendingIndexedDraws]) return;
@@ -40706,8 +41266,16 @@ controlPointIndexBufferOffset:(NSUInteger)controlPointIndexBufferOffset
         [e drawIndexedPrimitives:primitiveType indexType:indexType indexBuffer:indexBuffer indexBufferOffset:indexBufferOffset indirectBuffer:indirectBuffer indirectBufferOffset:indirectBufferOffset];
     }];
 }
+- (void)_noteIndirectCommands:(NMV2IndirectCommandBuffer *)icb {
+    if (!icb) return;
+    if (!_icbs) _icbs = [[NSMutableArray alloc] init];
+    if ([_icbs indexOfObjectIdenticalTo:icb] == NSNotFound) [_icbs addObject:icb];
+}
 - (void)executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)indirectCommandBuffer
                       withRange:(NSRange)executionRange {
+    NMV2IndirectCommandBuffer *icb = nm_v2_as_icb(indirectCommandBuffer);
+    [self _noteIndirectCommands:icb];
+    if (!_late && [icb _needsShaderFor:executionRange]) _late = YES;
     [self _push:^(NMV2RenderCommandEncoder *e) {
         [e executeCommandsInBuffer:indirectCommandBuffer withRange:executionRange];
     }];
@@ -40715,13 +41283,22 @@ controlPointIndexBufferOffset:(NSUInteger)controlPointIndexBufferOffset
 - (void)executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)indirectCommandBuffer
                  indirectBuffer:(id<MTLBuffer>)indirectRangeBuffer
            indirectBufferOffset:(NSUInteger)indirectBufferOffset {
+    NMV2IndirectCommandBuffer *icb = nm_v2_as_icb(indirectCommandBuffer);
+    NMV2Buffer *b = nm_v2_as_buffer(indirectRangeBuffer);
+    if (_ended || !icb || !nm_v2_icb_range_fits(b, indirectBufferOffset)) return;
+    nm_v2_icb_gpu_ranges.store(true, std::memory_order_relaxed);
+    [self _noteIndirectCommands:icb];
+    _late = YES;
+    const size_t index = _rangeSources.size();
+    _rangeSources.push_back({b, indirectBufferOffset});
+    __unsafe_unretained NMV2DeferredRenderCommandEncoder *me = self; // which holds the block, and is held by who runs it
     [self _push:^(NMV2RenderCommandEncoder *e) {
-        [e executeCommandsInBuffer:indirectCommandBuffer
-                    indirectBuffer:indirectRangeBuffer
-              indirectBufferOffset:indirectBufferOffset];
+        const auto *ranges = (const MTLIndirectCommandBufferExecutionRange *)[me->_ranges contents];
+        if (ranges) [e executeCommandsInBuffer:icb withRange:NSMakeRange(ranges[index].location, ranges[index].length)];
     }];
 }
 - (void)useResource:(id<MTLResource>)resource usage:(MTLResourceUsage)usage stages:(MTLRenderStages)stages {
+    if ((usage & MTLResourceUsageWrite) != 0) [self _noteIndirectCommands:nm_v2_as_icb(resource)];
     [self _push:^(NMV2RenderCommandEncoder *e) { [e useResource:resource usage:usage stages:stages]; }];
 }
 - (void)useResource:(id<MTLResource>)resource usage:(MTLResourceUsage)usage {
@@ -40730,7 +41307,11 @@ controlPointIndexBufferOffset:(NSUInteger)controlPointIndexBufferOffset
 - (void)useResources:(const id<MTLResource> __nonnull [__nonnull])resources count:(NSUInteger)count usage:(MTLResourceUsage)usage stages:(MTLRenderStages)stages {
     if (!resources || count == 0) return;
     NSMutableArray *arr = [NSMutableArray arrayWithCapacity:count];
-    for (NSUInteger i = 0; i < count; ++i) if (resources[i]) [arr addObject:resources[i]];
+    for (NSUInteger i = 0; i < count; ++i) {
+        if (!resources[i]) continue;
+        [arr addObject:resources[i]];
+        if ((usage & MTLResourceUsageWrite) != 0) [self _noteIndirectCommands:nm_v2_as_icb(resources[i])];
+    }
     [self _push:^(NMV2RenderCommandEncoder *e) {
         for (id<MTLResource> r in arr) [e useResource:r usage:usage stages:stages];
     }];
@@ -40816,6 +41397,75 @@ controlPointIndexBufferOffset:(NSUInteger)controlPointIndexBufferOffset
 - (void)setSampleMask:(NSUInteger)mask { (void)mask; }
 - (void)setSamplePositions:(const MTLSamplePosition *)positions count:(NSUInteger)count { (void)positions; (void)count; }
 - (void)setDepthStencilWriteDisabled:(BOOL)disabled { (void)disabled; }
+- (void)setDepthTestMinBound:(float)minBound maxBound:(float)maxBound {
+    [self _push:^(NMV2RenderCommandEncoder *e) { [e setDepthTestMinBound:minBound maxBound:maxBound]; }];
+}
+- (void)setTessellationFactorBuffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset instanceStride:(NSUInteger)instanceStride {
+    [self _push:^(NMV2RenderCommandEncoder *e) { [e setTessellationFactorBuffer:buffer offset:offset instanceStride:instanceStride]; }];
+}
+- (void)setTessellationFactorScale:(float)scale {
+    [self _push:^(NMV2RenderCommandEncoder *e) { [e setTessellationFactorScale:scale]; }];
+}
+- (void)drawPatches:(NSUInteger)controlPoints patchStart:(NSUInteger)patchStart patchCount:(NSUInteger)patchCount patchIndexBuffer:(id<MTLBuffer>)patchIndexBuffer patchIndexBufferOffset:(NSUInteger)patchIndexBufferOffset instanceCount:(NSUInteger)instanceCount baseInstance:(NSUInteger)baseInstance {
+    [self _push:^(NMV2RenderCommandEncoder *e) {
+        [e drawPatches:controlPoints patchStart:patchStart patchCount:patchCount patchIndexBuffer:patchIndexBuffer patchIndexBufferOffset:patchIndexBufferOffset instanceCount:instanceCount baseInstance:baseInstance];
+    }];
+}
+- (void)drawPatches:(NSUInteger)controlPoints patchIndexBuffer:(id<MTLBuffer>)patchIndexBuffer patchIndexBufferOffset:(NSUInteger)patchIndexBufferOffset indirectBuffer:(id<MTLBuffer>)indirectBuffer indirectBufferOffset:(NSUInteger)indirectBufferOffset {
+    [self _push:^(NMV2RenderCommandEncoder *e) {
+        [e drawPatches:controlPoints patchIndexBuffer:patchIndexBuffer patchIndexBufferOffset:patchIndexBufferOffset indirectBuffer:indirectBuffer indirectBufferOffset:indirectBufferOffset];
+    }];
+}
+- (void)drawIndexedPatches:(NSUInteger)controlPoints patchStart:(NSUInteger)patchStart patchCount:(NSUInteger)patchCount patchIndexBuffer:(id<MTLBuffer>)patchIndexBuffer patchIndexBufferOffset:(NSUInteger)patchIndexBufferOffset controlPointIndexBuffer:(id<MTLBuffer>)controlPointIndexBuffer controlPointIndexBufferOffset:(NSUInteger)controlPointIndexBufferOffset instanceCount:(NSUInteger)instanceCount baseInstance:(NSUInteger)baseInstance {
+    [self _push:^(NMV2RenderCommandEncoder *e) {
+        [e drawIndexedPatches:controlPoints patchStart:patchStart patchCount:patchCount patchIndexBuffer:patchIndexBuffer patchIndexBufferOffset:patchIndexBufferOffset controlPointIndexBuffer:controlPointIndexBuffer controlPointIndexBufferOffset:controlPointIndexBufferOffset instanceCount:instanceCount baseInstance:baseInstance];
+    }];
+}
+- (void)drawIndexedPatches:(NSUInteger)controlPoints patchIndexBuffer:(id<MTLBuffer>)patchIndexBuffer patchIndexBufferOffset:(NSUInteger)patchIndexBufferOffset controlPointIndexBuffer:(id<MTLBuffer>)controlPointIndexBuffer controlPointIndexBufferOffset:(NSUInteger)controlPointIndexBufferOffset indirectBuffer:(id<MTLBuffer>)indirectBuffer indirectBufferOffset:(NSUInteger)indirectBufferOffset {
+    [self _push:^(NMV2RenderCommandEncoder *e) {
+        [e drawIndexedPatches:controlPoints patchIndexBuffer:patchIndexBuffer patchIndexBufferOffset:patchIndexBufferOffset controlPointIndexBuffer:controlPointIndexBuffer controlPointIndexBufferOffset:controlPointIndexBufferOffset indirectBuffer:indirectBuffer indirectBufferOffset:indirectBufferOffset];
+    }];
+}
+// Tile shaders are not supported: see NMV2RenderCommandEncoder.
+- (void)setTileBytes:(const void *)bytes length:(NSUInteger)length atIndex:(NSUInteger)index { (void)bytes; (void)length; (void)index; }
+- (void)setTileBuffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index { (void)buffer; (void)offset; (void)index; }
+- (void)setTileBufferOffset:(NSUInteger)offset atIndex:(NSUInteger)index { (void)offset; (void)index; }
+- (void)setTileBuffers:(const id<MTLBuffer> __nullable[__nonnull])buffers offsets:(const NSUInteger[__nonnull])offsets withRange:(NSRange)range {
+    (void)buffers; (void)offsets; (void)range;
+}
+- (void)setTileTexture:(id<MTLTexture>)texture atIndex:(NSUInteger)index { (void)texture; (void)index; }
+- (void)setTileTextures:(const id<MTLTexture> __nullable[__nonnull])textures withRange:(NSRange)range { (void)textures; (void)range; }
+- (void)setTileSamplerState:(id<MTLSamplerState>)sampler atIndex:(NSUInteger)index { (void)sampler; (void)index; }
+- (void)setTileSamplerStates:(const id<MTLSamplerState> __nullable[__nonnull])samplers withRange:(NSRange)range { (void)samplers; (void)range; }
+- (void)setTileSamplerState:(id<MTLSamplerState>)sampler lodMinClamp:(float)lodMinClamp lodMaxClamp:(float)lodMaxClamp atIndex:(NSUInteger)index {
+    (void)sampler; (void)lodMinClamp; (void)lodMaxClamp; (void)index;
+}
+- (void)setTileSamplerStates:(const id<MTLSamplerState> __nullable[__nonnull])samplers lodMinClamps:(const float[__nonnull])lodMinClamps lodMaxClamps:(const float[__nonnull])lodMaxClamps withRange:(NSRange)range {
+    (void)samplers; (void)lodMinClamps; (void)lodMaxClamps; (void)range;
+}
+- (void)setThreadgroupMemoryLength:(NSUInteger)length offset:(NSUInteger)offset atIndex:(NSUInteger)index { (void)length; (void)offset; (void)index; }
+- (void)dispatchThreadsPerTile:(MTLSize)threadsPerTile {
+    [self _push:^(NMV2RenderCommandEncoder *e) { [e dispatchThreadsPerTile:threadsPerTile]; }];
+}
+@end
+
+@implementation NMV2LateRenderCommandEncoder
+- (void)setColorStoreAction:(MTLStoreAction)storeAction atIndex:(NSUInteger)index { _descriptor.colorAttachments[index].storeAction = storeAction; }
+- (void)setColorStoreActionOptions:(MTLStoreActionOptions)options atIndex:(NSUInteger)index { _descriptor.colorAttachments[index].storeActionOptions = options; }
+- (void)setDepthStoreAction:(MTLStoreAction)storeAction { _descriptor.depthAttachment.storeAction = storeAction; }
+- (void)setDepthStoreActionOptions:(MTLStoreActionOptions)options { _descriptor.depthAttachment.storeActionOptions = options; }
+- (void)setStencilStoreAction:(MTLStoreAction)storeAction { _descriptor.stencilAttachment.storeAction = storeAction; }
+- (void)setStencilStoreActionOptions:(MTLStoreActionOptions)options { _descriptor.stencilAttachment.storeActionOptions = options; }
+- (void)endEncoding {
+    if (_ended) return;
+    _ended = YES;
+    [_cmdBuf _encodePass:_descriptor from:@[self]];
+    [_cmdBuf _endActiveParallelEncoder];
+    _cmdBuf = nil;
+}
+- (void)dealloc {
+    if (!_ended) [_cmdBuf _endActiveParallelEncoder];
+}
 @end
 
 @implementation NMV2ParallelRenderCommandEncoder
@@ -40898,17 +41548,7 @@ controlPointIndexBufferOffset:(NSUInteger)controlPointIndexBufferOffset
         NMV2CommandBuffer *cb;
         ~ParallelEncGuard() { [cb _endActiveParallelEncoder]; }
     } guard{cb};
-    NMV2RenderCommandEncoder *realEnc = (NMV2RenderCommandEncoder *)[cb renderCommandEncoderWithDescriptor:desc];
-    if (!realEnc) return;
-    NSUInteger idx = 0;
-    for (NMV2DeferredRenderCommandEncoder *sub in subs) {
-        if (idx > 0) {
-            [realEnc _resetSubEncoderState];
-        }
-        [sub _replayInto:realEnc];
-        ++idx;
-    }
-    [realEnc endEncoding];
+    [cb _encodePass:desc from:subs];
 }
 - (void)dealloc {
     if (!_ended) {
@@ -49478,7 +50118,7 @@ static void nm_v2_fill_base_limits(id device);
 - (BOOL)supportsIndirectTessellation { return [self supportsTessellation]; }
 - (BOOL)supportsIndirectStageInRegion { return NO; }
 - (BOOL)supportsGFXIndirectCommandBuffers { return YES; }
-- (BOOL)supportsCMPIndirectCommandBuffers { return NO; }
+- (BOOL)supportsCMPIndirectCommandBuffers { return YES; }
 - (BOOL)supports3DBCTextures { return NO; }
 - (BOOL)supportsBinaryLibraries { return NO; }
 - (BOOL)supportsStatefulDynamicLibraries { return NO; }
@@ -49524,28 +50164,38 @@ static void nm_v2_fill_base_limits(id device);
 - (id<MTLArgumentEncoder>)newArgumentEncoderWithLayout:(id)layout {
     return [self newIndirectArgumentEncoderWithLayout:layout];
 }
-// Indirect command buffers for draws; none for compute commands (supportsCMPIndirectCommandBuffers
-// == NO), tessellation or mesh shaders.
+// Indirect command buffers for draws or for dispatches; none for tessellation or mesh shaders.
 - (id<MTLIndirectCommandBuffer>)newIndirectCommandBufferWithDescriptor:(MTLIndirectCommandBufferDescriptor *)descriptor
                                                        maxCommandCount:(NSUInteger)maxCount
                                                                options:(MTLResourceOptions)options {
     const NSUInteger draws = MTLIndirectCommandTypeDraw | MTLIndirectCommandTypeDrawIndexed;
-    if (!descriptor || maxCount == 0u || maxCount > UINT32_MAX / sizeof(NmIcbRecord)) return nil;
-    if (((NSUInteger)descriptor.commandTypes & ~draws) != 0u) {
-        nm_v2_icb_log_once(16u, "refused one for other commands than draws");
+    const NSUInteger dispatches = MTLIndirectCommandTypeConcurrentDispatch | MTLIndirectCommandTypeConcurrentDispatchThreads;
+    if (!descriptor || maxCount == 0u || maxCount > UINT32_MAX / sizeof(NmIcbRecord) - 1u) return nil;
+    const NSUInteger types = (NSUInteger)descriptor.commandTypes;
+    const BOOL compute = (types & dispatches) != 0u;
+    if ((types & ~(compute ? dispatches : draws)) != 0u) {
+        nm_v2_icb_log_once(16u, "refused one for other commands than draws or dispatches");
         return nil;
     }
-    id<MTLBuffer> records = [(id<MTLDevice>)self newBufferWithLength:maxCount * sizeof(NmIcbRecord)
+    id<MTLBuffer> records = [(id<MTLDevice>)self newBufferWithLength:NM_ICB_HEADER_BYTES + maxCount * sizeof(NmIcbRecord)
                                                              options:MTLResourceStorageModeShared];
     if (![(id)records isKindOfClass:[NMV2Buffer class]] || ![records contents]) return nil;
     NMV2IndirectCommandBuffer *icb = [[NMV2IndirectCommandBuffer alloc] init];
     icb->_device = (id<MTLDevice>)self;
     icb->_records = (NMV2Buffer *)records;
-    icb->_commands.resize(maxCount);
+    icb->_compute = compute;
+    if (compute) icb->_dispatches.resize(maxCount);
+    else icb->_commands.resize(maxCount);
+    icb->_undrawn.store(compute ? 0u : (uint32_t)maxCount, std::memory_order_relaxed);
     icb->_inheritBuffers = descriptor.inheritBuffers;
     icb->_inheritPipelineState = descriptor.inheritPipelineState;
+    const NSUInteger first = MIN(compute ? descriptor.maxKernelBufferBindCount : descriptor.maxVertexBufferBindCount, kNMV2MaxComputeBufferSlots);
+    const NSUInteger second = compute ? 0u : MIN(descriptor.maxFragmentBufferBindCount, kNMV2MaxComputeBufferSlots);
+    icb->_fragmentBuffersAt = (uint32_t)(sizeof(NmIcbState) + first * sizeof(NmIcbBuffer));
+    icb->_stateBytes = (uint32_t)(icb->_fragmentBuffersAt + second * sizeof(NmIcbBuffer));
     icb->_options = options;
-    memset([records contents], 0, maxCount * sizeof(NmIcbRecord));
+    memset([records contents], 0, NM_ICB_HEADER_BYTES + maxCount * sizeof(NmIcbRecord));
+    if (!compute) nm_v2_icb_watched.store(kNMV2IcbWatchedPasses, std::memory_order_relaxed);
     return icb;
 }
 - (id)newIndirectCommandBufferWithDescriptor:(MTLIndirectCommandBufferDescriptor *)descriptor

@@ -651,7 +651,7 @@ const char *nm_air_compiler_revision(void) {
             return e && e[0] != '\0' && e[0] != '0';
         };
         // Keep default revision tag compact (< 180 bytes) so air_cache files stay well under limits.
-        std::string tag = "air-to-nir-v122-tpcap" + std::to_string(fstpcap) +
+        std::string tag = "air-to-nir-v123-tpcap" + std::to_string(fstpcap) +
                           "-w128r" + std::to_string(w128_cap) + "mw" + std::to_string(w128_minw) +
                           "w4i" + std::to_string(w128_w4i);
         if (force_fine_deriv) tag += "-finederiv";
@@ -952,6 +952,8 @@ constexpr uint32_t kMtlDataPointer = 60u;
 constexpr uint32_t kMtlDataLong    = 103u;
 constexpr uint32_t kMtlDataULong   = 107u;
 constexpr uint32_t kMtlDataVft     = 115u;
+constexpr uint32_t kMtlDataRenderPipeline = 78u;  // MTLDataTypeRenderPipeline
+constexpr uint32_t kMtlDataComputePipeline = 79u; // MTLDataTypeComputePipeline
 constexpr uint32_t kMtlDataIcb     = 80u;  // MTLDataTypeIndirectCommandBuffer
 
 constexpr uint32_t kReflNoneIdx = 0xFFFFFFFFu;
@@ -1040,6 +1042,8 @@ uint32_t parse_mtl_data_type_name(const std::string &raw) {
     if (s == "sampler") return kMtlDataSampler;
     if (s.find("visible_function_table") != std::string::npos) return kMtlDataVft;
     if (s == "command_buffer") return kMtlDataIcb;
+    if (s.find("render_pipeline_state") != std::string::npos) return kMtlDataRenderPipeline;
+    if (s.find("compute_pipeline_state") != std::string::npos) return kMtlDataComputePipeline;
 
     auto match_mat = [](const std::string &n, const char *base, uint32_t base_id) -> uint32_t {
         const size_t bl = std::strlen(base);
@@ -1597,7 +1601,8 @@ struct ArgBufLayoutBuilder {
                             kind = NM_AIR_ARGBUF_TEXTURE; have_kind = true;
                         } else if (ik == "air.sampler") {
                             kind = NM_AIR_ARGBUF_SAMPLER; have_kind = true;
-                        } else if (ik == "air.visible_function_table" || ik == "air.command_buffer") {
+                        } else if (ik == "air.visible_function_table" || ik == "air.command_buffer" ||
+                                   ik == "air.compute_pipeline_state" || ik == "air.render_pipeline_state") {
                             // An 8-byte handle the encoder writes with a setter of its own.
                             kind = NM_AIR_ARGBUF_VFT; have_kind = true;
                         } else if (ik == "air.indirect_constant") {

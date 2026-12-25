@@ -127,6 +127,7 @@ struct LoweredReflectionMeta {
     bool uses_shared_mem = false;
     bool has_imageblock_write = false;
     bool uses_simdgroup_matrix = false;
+    bool encodes_state = false;  // NM_AIR_REFL_ENCODES_STATE
 };
 
 struct LoweringResult {

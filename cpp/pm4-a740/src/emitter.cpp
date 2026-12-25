@@ -759,7 +759,8 @@ enum a6xx_format map_pixel_format(uint16_t fmt, enum a3xx_color_swap &swap_out,
             ifmt_out = R2D_FLOAT16;
             return FMT6_11_11_10_FLOAT;
         case NM_FMT_RGB9E5_FLOAT:
-            ifmt_out = R2D_FLOAT32;
+            // Half floats between the units (Mesa tu_clear_blit.cc format_to_ifmt), as for RG11B10.
+            ifmt_out = R2D_FLOAT16;
             return FMT6_9_9_9_E5_FLOAT;
         case NM_FMT_RG32_UINT:
             ifmt_out = R2D_INT32;
@@ -889,6 +890,13 @@ uint16_t bc_raw_copy_alias_format(uint16_t fmt, uint32_t &bw_out, uint32_t &bh_o
         default:
             return NM_FMT_NONE;
     }
+}
+
+// The format a byte-exact blit copy moves a texture's bytes as, where that is not its own. RGB9E5's words go as R32_UINT, like Turnip's
+// copies (tu_clear_blit.cc copy_format). As FMT6_9_9_9_E5_FLOAT with 32-bit floats between the units the 2D engine of an Adreno 750 never
+// finished: KGSL reported a hang at the first face of GFXBench Aztec Ruins' light probe and took the app's context away.
+uint16_t raw_copy_format(uint16_t fmt) {
+    return fmt == NM_FMT_RGB9E5_FLOAT ? static_cast<uint16_t>(NM_FMT_R32_UINT) : fmt;
 }
 
 // Format for a byte-exact blit copy. 4:2:2 textures (MTLPixelFormatGBGR422 / BGRG422) have no A2D render format
@@ -3950,6 +3958,7 @@ static NmEmitStatus emit_command_batch_opts_for(const uint8_t *batch_bytes, size
         enum a3xx_color_swap sw{};
         enum a6xx_2d_ifmt ifmt{};
         bool srgb = false;
+        cp.pixel_format = raw_copy_format(cp.pixel_format);
         const enum a6xx_format hw_fmt = map_copy_pixel_format(cp.pixel_format, sw, ifmt, srgb);
         const uint32_t bpp = pixel_format_bpp(cp.pixel_format);
         if (hw_fmt == FMT6_NONE || bpp == 0u) return false;
@@ -9985,6 +9994,7 @@ static NmEmitStatus emit_command_batch_opts_for(const uint8_t *batch_bytes, size
                 enum a3xx_color_swap fmt_swap{};
                 enum a6xx_2d_ifmt fmt_ifmt{};
                 bool fmt_srgb = false;
+                cp.pixel_format = raw_copy_format(cp.pixel_format);
                 const enum a6xx_format hw_fmt = map_copy_pixel_format(cp.pixel_format, fmt_swap, fmt_ifmt, fmt_srgb);
                 const uint32_t bpp = pixel_format_bpp(cp.pixel_format);
                 if (hw_fmt == FMT6_NONE || bpp == 0u) {
@@ -10474,6 +10484,9 @@ static NmEmitStatus emit_command_batch_opts_for(const uint8_t *batch_bytes, size
                 }
                 const uint32_t dst_w = (rot_mode == 1u || rot_mode == 3u) ? height : width;
                 const uint32_t dst_h = (rot_mode == 1u || rot_mode == 3u) ? width : height;
+                if (src_fmt == dst_fmt) {
+                    src_fmt = dst_fmt = raw_copy_format(src_fmt);
+                }
                 enum a3xx_color_swap src_swap{}, dst_swap{};
                 enum a6xx_2d_ifmt src_ifmt{}, dst_ifmt{};
                 bool src_srgb = false, dst_srgb = false;

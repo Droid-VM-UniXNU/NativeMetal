@@ -336,7 +336,7 @@ enum a6xx_format map_color_format(uint16_t fmt, enum a3xx_color_swap &swap_out,
             ifmt_out = R2D_FLOAT16;
             return FMT6_11_11_10_FLOAT;
         case NM_FMT_RGB9E5_FLOAT:
-            ifmt_out = R2D_FLOAT32;
+            ifmt_out = R2D_FLOAT16;   // Mesa tu_clear_blit.cc format_to_ifmt
             return FMT6_9_9_9_E5_FLOAT;
         case NM_FMT_RG32_UINT:
             ifmt_out = R2D_INT32;

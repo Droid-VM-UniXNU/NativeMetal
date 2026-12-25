@@ -4920,6 +4920,88 @@ void test_ycbcr422_blit_copies_are_raw_16bit() {
     printf("PASS: GBGR422/BGRG422 buffer<->texture and texture copies emit as raw 16-bit A2D/M2M copies\n");
 }
 
+// RGB9E5 textures: a byte-exact copy moves their words as R32_UINT (Mesa tu_clear_blit.cc copy_format), in both directions and between
+// textures, tiled or not; a scaled one (mipmaps) keeps the format, with half floats between the units (format_to_ifmt).
+void test_rgb9e5_blit_copies_are_raw_32bit() {
+    const uint64_t as_gen = 1;
+    const uint64_t buf_va = NM_ADRENO740_VA_START + 0x100000ULL;
+    const uint64_t tex_va = NM_ADRENO740_VA_START + 0x200000ULL;
+    const uint64_t tex2_va = NM_ADRENO740_VA_START + 0x300000ULL;
+    const uint16_t fmt = NM_FMT_RGB9E5_FLOAT;
+    for (const uint16_t layout : {static_cast<uint16_t>(NM_LAYOUT_LINEAR), static_cast<uint16_t>(NM_LAYOUT_TILED_6_3)}) {
+        std::vector<NmResourceDescriptor> ress = {
+            make_res(1, NM_RES_BUFFER, buf_va, 0x40000, as_gen),
+            make_res(2, NM_RES_TEXTURE_2D, tex_va, 0x40000, as_gen, fmt, 256, 256, 1024),
+            make_res(3, NM_RES_TEXTURE_2D, tex2_va, 0x40000, as_gen, fmt, 256, 256, 1024),
+        };
+        ress[1].layout = ress[2].layout = layout;
+        auto check = [&](const NmCommandRecord &c, const std::vector<uint8_t> &payload, uint32_t hw_fmt, uint32_t ifmt) {
+            auto batch = build_batch(as_gen, {c}, ress, {}, {}, payload);
+            NmPm4SegmentedResult res{};
+            assert(nm_pm4_a740_emit_batch(batch.data(), batch.size(), as_gen, nullptr, &res) == NM_EMIT_OK);
+            const std::vector<uint32_t> words(res.words, res.words + res.word_count);
+            nm_pm4_a740_result_free(&res);
+            uint32_t dst_info = 0, blt = 0;
+            assert(last_reg_value(words, REG_A6XX_RB_A2D_DEST_BUFFER_INFO, &dst_info));
+            assert(last_reg_value(words, REG_A6XX_RB_A2D_BLT_CNTL, &blt));
+            assert(((dst_info & A6XX_RB_A2D_DEST_BUFFER_INFO_COLOR_FORMAT__MASK) >>
+                    A6XX_RB_A2D_DEST_BUFFER_INFO_COLOR_FORMAT__SHIFT) == hw_fmt);
+            assert(((blt & A6XX_RB_A2D_BLT_CNTL_COLOR_FORMAT__MASK) >> A6XX_RB_A2D_BLT_CNTL_COLOR_FORMAT__SHIFT) == hw_fmt);
+            assert(((blt & A6XX_RB_A2D_BLT_CNTL_IFMT__MASK) >> A6XX_RB_A2D_BLT_CNTL_IFMT__SHIFT) == ifmt);
+        };
+        NmBufferTextureCopyPayload cp{};
+        cp.buf_va = buf_va;
+        cp.tex_va = tex_va;
+        cp.tex_size_bytes = 0x40000;
+        cp.buf_bytes_per_row = 1024;
+        cp.tex_bytes_per_row = 1024;
+        cp.tex_width = cp.copy_width = 256;
+        cp.tex_height = cp.copy_height = 256;
+        cp.pixel_format = fmt;
+        cp.tex_layout = layout;
+        std::vector<uint8_t> payload(sizeof(cp));
+        std::memcpy(payload.data(), &cp, sizeof(cp));
+        for (const uint16_t op : {static_cast<uint16_t>(NM_CMD_BLIT_COPY_BUFFER_TO_TEXTURE),
+                                  static_cast<uint16_t>(NM_CMD_BLIT_COPY_TEXTURE_TO_BUFFER)}) {
+            NmCommandRecord c{};
+            c.opcode = op;
+            c.flags = NM_CMD_FLAG_SAFE_SPLIT_POINT;
+            c.payload_bytes = sizeof(cp);
+            check(c, payload, FMT6_32_UINT, R2D_INT32);
+        }
+        NmCommandRecord ct{};
+        ct.opcode = NM_CMD_BLIT_COPY_TEXTURE;
+        ct.flags = NM_CMD_FLAG_SAFE_SPLIT_POINT;
+        ct.inline_args[0] = tex_va;
+        ct.inline_args[1] = tex2_va;
+        ct.inline_args[2] = 256ULL | (256ULL << 32u);
+        ct.inline_args[3] = 1024ULL | (1024ULL << 32u);
+        ct.inline_args[4] = static_cast<uint64_t>(fmt) | (static_cast<uint64_t>(fmt) << 16u) |
+                            (static_cast<uint64_t>(layout) << 32u) | (static_cast<uint64_t>(layout) << 48u);
+        check(ct, {}, FMT6_32_UINT, R2D_INT32);
+        if (layout == NM_LAYOUT_LINEAR) {
+            NmMipmapGenPayload mp{};
+            mp.base_va = tex_va;
+            mp.total_size_bytes = 0x40000;
+            mp.width0 = mp.height0 = 128;
+            mp.pitch0 = 512;
+            mp.layer_size_bytes = 0x20000;
+            mp.pixel_format = fmt;
+            mp.layout = layout;
+            mp.mip_levels = 2;
+            mp.array_layers = 1;
+            std::vector<uint8_t> mip(sizeof(mp));
+            std::memcpy(mip.data(), &mp, sizeof(mp));
+            NmCommandRecord cm{};
+            cm.opcode = NM_CMD_BLIT_GENERATE_MIPMAPS;
+            cm.flags = NM_CMD_FLAG_SAFE_SPLIT_POINT;
+            cm.payload_bytes = sizeof(mp);
+            check(cm, mip, FMT6_9_9_9_E5_FLOAT, R2D_FLOAT16);
+        }
+    }
+    printf("PASS: RGB9E5 buffer<->texture and texture copies move R32_UINT words; its mipmaps use half floats\n");
+}
+
 void test_240_silicon_audit_regressions() {
     const uint64_t as_gen = 99;
 
@@ -17455,6 +17537,7 @@ int main(int argc, char **argv) {
     test_phase3_layer8a_desktop_formats_and_237_regressions(rd_layer8a);
     test_240_silicon_audit_regressions();
     test_ycbcr422_blit_copies_are_raw_16bit();
+    test_rgb9e5_blit_copies_are_raw_32bit();
     test_phase5a_gmem_pass_fusion_and_negatives(rd_fusion);
     test_p0_1_full_linkage_and_fs_sysvals(rd_p01);
     test_stage_b_run3_blend_and_vertex_formats();

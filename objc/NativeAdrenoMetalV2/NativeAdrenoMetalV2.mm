@@ -13042,6 +13042,10 @@ static std::unordered_map<std::string, NMV2ProfAgg> &nm_v2_prof_map(void) {
     BOOL _hasGpuCommands;
     BOOL _hasDirectCaptureWrite;
     BOOL _hasExternalIosurfaceWrite;
+    // The IOSurfaces its commands use, for the kernel (nm_v2_surface_uses_begin); its record there from the commit to the completion
+    std::vector<NmV2SurfaceUse> _surfaceUses;
+    BOOL _surfaceUsesBegun;
+    std::atomic<uint64_t> _surfaceTicket;
     BOOL _hasEventWaits;
     BOOL _retainedReferences;
     uint32_t _diagDrawCount;
@@ -13675,6 +13679,76 @@ static inline void nm_v2_sync_buffer_shadow_tex(__unsafe_unretained NMV2Texture 
     }
 }
 
+// The kernel's record of the IOSurfaces a command buffer uses, from its commit to its completion. On Apple's GPUs IOSurfaceLock waits
+// for the GPU work that uses the surface, and a submission here does not name its surfaces; DroidVM's kernel takes the names
+// (nm_v2_surface_access) and its IOSurfaceLock waits for them: WebKit's canvases, which CoreAnimation draws with the GPU and the CPU
+// reads and writes in between, need it. The answers are the kernel's, so one per process.
+static BOOL nm_v2_kernel_tracks_surfaces(NmV2Device *dev) {
+    static std::atomic<int> sTracks{-1};
+    int tracks = sTracks.load(std::memory_order_acquire);
+    if (tracks < 0 && dev) {
+        const char *off = getenv("NATIVE_METAL_DISABLE_SURFACE_USES");
+        uint64_t ticket = 0ULL;
+        tracks = !(off && off[0] == '1') &&
+                 nm_v2_surface_access(dev, 0ULL, nullptr, 0u, 0u, &ticket) == NM_V2_OK && ticket != 0ULL;
+        if (ticket != 0ULL) (void)nm_v2_surface_access(dev, ticket, nullptr, 0u, 0u, nullptr);
+        sTracks.store(tracks, std::memory_order_release);
+    }
+    return tracks > 0;
+}
+static BOOL nm_v2_surface_ask(NmV2Device *dev, uint32_t question, uint64_t yes) {
+    uint64_t answer = 0ULL;
+    if (nm_v2_surface_access(dev, 0ULL, nullptr, 0u, question, &answer) != NM_V2_OK) return NO;
+    if (answer == yes) return YES;
+    if (answer != 0ULL) (void)nm_v2_surface_access(dev, answer, nullptr, 0u, 0u, nullptr);
+    return NO;
+}
+// Whether IOSurfaceLock waits for those records; where it does not, the compositor waits for its captures itself (below).
+static BOOL nm_v2_surface_locks_wait(NmV2Device *dev) {
+    static std::atomic<int> sWait{-1};
+    int waits = sWait.load(std::memory_order_acquire);
+    if (waits < 0 && dev) {
+        waits = nm_v2_kernel_tracks_surfaces(dev) && nm_v2_surface_ask(dev, NM_V2_SURFACE_ASK_LOCK, NM_V2_SURFACE_LOCKS_WAIT);
+        sWait.store(waits, std::memory_order_release);
+    }
+    return waits > 0;
+}
+// Before the commit returns: the caller may lock a surface next.
+static void nm_v2_surface_uses_begin(__unsafe_unretained NMV2CommandBuffer *cb, NmV2Device *dev) {
+    std::vector<NmV2SurfaceUse> uses;
+    NMV2_LOCK(cb) {
+        if (cb->_surfaceUsesBegun) return;
+        cb->_surfaceUsesBegun = YES;
+        uses.swap(cb->_surfaceUses);
+    }
+    if (uses.empty() || !dev || !nm_v2_kernel_tracks_surfaces(dev)) return;
+    uint64_t ticket = 0ULL;
+    for (size_t at = 0; at < uses.size(); at += NM_V2_SURFACE_USES_PER_CALL) {
+        const uint32_t count = (uint32_t)std::min<size_t>(NM_V2_SURFACE_USES_PER_CALL, uses.size() - at);
+        if (nm_v2_surface_access(dev, ticket, uses.data() + at, count, 0u, ticket ? nullptr : &ticket) != NM_V2_OK) break;
+    }
+    cb->_surfaceTicket.store(ticket, std::memory_order_release);
+}
+static void nm_v2_surface_uses_end(__unsafe_unretained NMV2CommandBuffer *cb, NmV2Device *dev) {
+    const uint64_t ticket = cb->_surfaceTicket.exchange(0ULL, std::memory_order_acq_rel);
+    if (ticket != 0ULL && dev) (void)nm_v2_surface_access(dev, ticket, nullptr, 0u, 0u, nullptr);
+}
+// The compositor's GPU work may run ahead of an app's drawing submitted before it (a higher priority is another ring), where Apple's
+// GPU orders a read of an IOSurface after the writes queued before it. So before it is submitted, a command buffer of the compositor
+// waits for the work of other processes that writes a surface it reads.
+static void nm_v2_surface_uses_await_writers(__unsafe_unretained NMV2CommandBuffer *cb, NmV2Device *dev) {
+    if (!nm_v2_is_window_server_proc()) return;
+    const uint64_t ticket = cb->_surfaceTicket.load(std::memory_order_acquire);
+    if (ticket == 0ULL || !dev) return;
+    static std::atomic<int> sAwaits{-1};
+    int awaits = sAwaits.load(std::memory_order_acquire);
+    if (awaits < 0) {
+        awaits = nm_v2_surface_ask(dev, NM_V2_SURFACE_ASK_AWAIT, NM_V2_SURFACE_AWAITS);
+        sAwaits.store(awaits, std::memory_order_release);
+    }
+    if (awaits > 0) (void)nm_v2_surface_access(dev, ticket, nullptr, 0u, NM_V2_SURFACE_AWAIT_WRITERS, nullptr);
+}
+
 // WindowServer / replayd return linear capture IOSurfaces (screencapture, ScreenCaptureKit,
 // CGDisplayCreateImage) over IPC after commit/scheduled without waiting for GPU completion,
 // relying on IOGPUFamily's implicit write-fence sync inside IOSurfaceLock (absent on UniXNU).
@@ -13692,6 +13766,9 @@ static inline BOOL nm_v2_is_ws_linear_iosurface_write(__unsafe_unretained NMV2Te
         return e && e[0] != '\0' && e[0] != '0';
     }();
     if (sDisableCaptureSync || !tex) return NO;
+    // The reader's IOSurfaceLock waits by itself. (On iPadOS the frames the render server draws for the display are such surfaces too,
+    // and it waited for the GPU in every one of them.)
+    if (nm_v2_surface_locks_wait(nm_v2_dev_ptr(tex->_device, tex->_backendBox))) return NO;
     __unsafe_unretained NMV2Texture *base = tex;
     while (base->_parentTexture) base = base->_parentTexture;
     if (!base->_iosurface || base->_iosurfaceShadowRoot || !base->_iosurfaceRoot) return NO;
@@ -25075,6 +25152,7 @@ static constexpr NSUInteger kNMV2QueueOqScratchMaxIdle = 8u;
     [cb _registerCommittedShadowWritesIfNeeded];
     BOOL runInline = NO;
     NMV2DeviceState *commitSt = cb->_deviceState ?: nm_v2_state(_device);
+    nm_v2_surface_uses_begin(cb, commitSt ? commitSt->_dev : nullptr);
     // #510 P2 #16: Only disable inline submit when this CB actually overlaps a live shadow root
     // (never let an unrelated shadow root on the same device penalize 64B-aligned WindowServer drawables!).
     const BOOL hasDirectShadowOverlap = [cb _hasAnyDirectShadowOverlapForDeviceState:commitSt];
@@ -26200,8 +26278,10 @@ static NMV2VideoLease *nm_v2_create_video_lease(NSArray *objects) NS_RETURNS_RET
     BOOL anyShadow = NO;
     BOOL anySyncDirect = NO;
     BOOL anyExtIosWrite = NO;
+    BOOL anySurface = NO;
     for (const NMV2CmdPhysAccess &a : accesses) {
         if (a.shadowRoot != nil) anyShadow = YES;
+        else if (a.range.iosurfaceId != 0u) anySurface = YES;
         if (a.syncDirectWrite) anySyncDirect = YES;
         if (a.isWrite && (a.range.iosurfaceId != 0u || a.range.fallbackSurfPtr != 0ULL)) {
             anyExtIosWrite = YES;
@@ -26211,6 +26291,19 @@ static NMV2VideoLease *nm_v2_create_video_lease(NSArray *objects) NS_RETURNS_RET
         NMV2_LOCK(self) {
             if (anySyncDirect) _hasDirectCaptureWrite = YES;
             if (anyExtIosWrite) _hasExternalIosurfaceWrite = YES;
+        }
+    }
+    if (anySurface) {
+        NMV2_LOCK(self) {
+            for (const NMV2CmdPhysAccess &a : accesses) {
+                // Not a shadow's: the driver copies it to the surface at the completion, with the surface locked.
+                if (a.shadowRoot != nil || a.range.iosurfaceId == 0u) continue;
+                auto same = std::find_if(_surfaceUses.begin(), _surfaceUses.end(), [&](const NmV2SurfaceUse &u) {
+                    return u.surface == a.range.iosurfaceId;
+                });
+                if (same == _surfaceUses.end()) _surfaceUses.push_back({a.range.iosurfaceId, a.isWrite ? 1u : 0u});
+                else if (a.isWrite) same->written = 1u;
+            }
         }
     }
     // R13/R14-2 fast-path: when no access is a shadow root and the active batch has no shadow syncs,
@@ -27193,6 +27286,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
         [shadowSt _finishCommittedShadowWrites:committedWrites
                         committedDirectWriteId:committedDirectWriteId];
     }
+    nm_v2_surface_uses_end(self, shadowSt ? shadowSt->_dev : nullptr);
 
     NSArray<NMV2PendingPresent *> *presents = nil;
     NSArray<NMV2PendingEventOp *> *signals = nil;
@@ -27521,6 +27615,8 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
     BOOL tailReservationsHeld = NO;
     uint64_t tailDirectLeaseId = 0ULL;
 
+    nm_v2_surface_uses_await_writers(self, st ? st->_dev : nullptr);
+    for (NMV2CommandBuffer *f in coalescedFollowers) nm_v2_surface_uses_await_writers(f, st ? st->_dev : nullptr);
     NMV2_LOCK(self) {
         _kernelStartTime = nm_v2_uptime_sec();
         hasExistingError = (_error != nil);
@@ -29135,6 +29231,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
     [self _emitPendingGpuRotPresents];
     [self _runCommitTimeUboCopies];
     [self _registerCommittedShadowWritesIfNeeded];
+    nm_v2_surface_uses_begin(self, nm_v2_dev_ptr(_device, nil));
     BOOL shouldRun = NO;
     NMV2_LOCK(self) {
         if (_status < MTLCommandBufferStatusCommitted) {
@@ -31119,6 +31216,7 @@ static void nm_v2_copy_promoted_linear_to_ubwc(NMV2CommandBuffer *cb,
 }
 - (void)dealloc {
     [self _releaseHandlerOrder];
+    nm_v2_surface_uses_end(self, nm_v2_dev_ptr(_device, nil));
     if (_committedShadowWriteRoots.count > 0 || _committedDirectWriteId != 0ULL) {
         NMV2DeviceState *st = nm_v2_state(_device);
         if (st) {

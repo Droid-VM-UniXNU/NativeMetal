@@ -13350,6 +13350,78 @@ fn wait_spin_budget_ns() -> u64 {
     })
 }
 
+/// One IOSurface a command buffer uses, and whether it writes it.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct NmV2SurfaceUse {
+    pub surface: u32,
+    pub written: u32,
+}
+
+/// Records of one call at most (the kernel's limit).
+pub const NM_V2_SURFACE_USES_PER_CALL: u32 = 256;
+
+/// Tells the kernel which IOSurfaces a command buffer uses, so that its `IOSurfaceLock` waits for the GPU as it does on Apple's
+/// GPUs. `ticket` 0 begins a record with `uses`, a ticket adds to it, and a ticket without uses ends it. With `ask` 1 the call
+/// waits instead (100 ms at most) until the work of other processes begun before the ticket has written the surfaces it reads;
+/// with `ask` 2 `out_ticket` says whether the kernel can do that, with `ask` 3 whether its `IOSurfaceLock` waits for the records.
+/// `NM_V2_ERR_UNSUPPORTED` where the kernel keeps no such record.
+#[unsafe(no_mangle)]
+pub extern "C" fn nm_v2_surface_access(
+    dev: *mut NmV2Device,
+    ticket: u64,
+    uses: *const NmV2SurfaceUse,
+    count: u32,
+    ask: u32,
+    out_ticket: *mut u64,
+) -> i32 {
+    guard_ffi(|| {
+        if dev.is_null() || (uses.is_null() && count != 0) || count > NM_V2_SURFACE_USES_PER_CALL {
+            return NM_V2_ERR_INVALID_ARG;
+        }
+        #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
+        {
+            let d = unsafe { &*dev };
+            let Some((connect, selector)) = d.wait_fence_handle else {
+                return NM_V2_ERR_UNSUPPORTED;
+            };
+            if selector == backend_xnu_adreno::abi::direct::SELECTOR {
+                return NM_V2_ERR_UNSUPPORTED;
+            }
+            let records = if count == 0 { &[][..] } else { unsafe { core::slice::from_raw_parts(uses, count as usize) } };
+            let mut input = [0u8; 16 + 8 * NM_V2_SURFACE_USES_PER_CALL as usize];
+            input[..8].copy_from_slice(&ticket.to_le_bytes());
+            input[8..12].copy_from_slice(&count.to_le_bytes());
+            input[12..16].copy_from_slice(&ask.to_le_bytes());
+            for (bytes, record) in input[16..].chunks_exact_mut(8).zip(records) {
+                bytes[..4].copy_from_slice(&record.surface.to_le_bytes());
+                bytes[4..].copy_from_slice(&record.written.to_le_bytes());
+            }
+            let mut answer = [0u8; 8];
+            return match backend_xnu_adreno::transport::iokit::call_tunnel_raw(
+                connect,
+                selector,
+                backend_xnu_adreno::abi::method::DROIDVM_SURFACE_ACCESS,
+                &input[..16 + 8 * records.len()],
+                &mut answer,
+            ) {
+                Ok(_) => {
+                    if !out_ticket.is_null() {
+                        unsafe { *out_ticket = u64::from_le_bytes(answer) };
+                    }
+                    NM_V2_OK
+                }
+                Err(_) => NM_V2_ERR_UNSUPPORTED,
+            };
+        }
+        #[cfg(not(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock"))))]
+        {
+            let _ = (ticket, ask, out_ticket);
+            NM_V2_ERR_UNSUPPORTED
+        }
+    })
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn nm_v2_wait_fence(
     dev: *mut NmV2Device,

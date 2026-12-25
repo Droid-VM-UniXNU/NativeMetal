@@ -47,6 +47,8 @@ pub mod method {
     pub const SUBMIT_MANIFEST: u32 = 19;
     pub const GET_SURFACE_GEN: u32 = 20;
     pub const SUBMIT_MANIFEST_FLEX: u32 = 21;
+    /// DroidVM's kernel only: the IOSurfaces a command buffer uses (`NmV2SurfaceUse` in the FFI).
+    pub const DROIDVM_SURFACE_ACCESS: u32 = 0x7200 + 11;
 }
 
 pub mod params_flags {

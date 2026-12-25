@@ -1200,6 +1200,24 @@ int32_t nm_v2_batch_commit_with_seeds(NmV2Device *dev, NmV2CommandBatch *batch,
                                       uint64_t *out_fence_value);
 int32_t nm_v2_wait_fence(NmV2Device *dev, uint64_t fence_value, uint64_t timeout_ns);
 
+// One IOSurface a command buffer uses, and whether it writes it.
+typedef struct NmV2SurfaceUse {
+    uint32_t surface;
+    uint32_t written;
+} NmV2SurfaceUse;
+enum {
+    NM_V2_SURFACE_USES_PER_CALL = 256,
+    NM_V2_SURFACE_AWAIT_WRITERS = 1,
+    NM_V2_SURFACE_ASK_AWAIT = 2,
+    NM_V2_SURFACE_ASK_LOCK = 3,
+};
+// What nm_v2_surface_access answers the two questions with where the kernel can wait for the writers, and where its IOSurfaceLock
+// waits for the records. A kernel that does not know a question begins a record of no surfaces.
+static const uint64_t NM_V2_SURFACE_AWAITS = 0x5265616457616974ull;
+static const uint64_t NM_V2_SURFACE_LOCKS_WAIT = 0x4c6f636b57616974ull;
+int32_t nm_v2_surface_access(NmV2Device *dev, uint64_t ticket, const NmV2SurfaceUse *uses, uint32_t count,
+                             uint32_t ask, uint64_t *out_ticket);
+
 uint32_t nm_v2_required_linear_bytes_per_row(uint16_t pixel_format, uint32_t width);
 uint32_t nm_v2_required_linear_bytes_per_row_msaa(uint16_t pixel_format, uint32_t width,
                                                   uint32_t sample_count);

@@ -165,6 +165,75 @@ struct NmPm4OqConfig {
     scratch_token: NmResourceToken,
 }
 
+/// Diagnostics for a failed in-process emit: the instrumented check that failed (`site=file:line`,
+/// command index, opcode) and, for the first three failures of the process, a dump of everything
+/// the emit read, for `tools/nm-emit-replay` on a host. Dump layout (little endian): `NMEMITF3`,
+/// u64 address-space generation, i32 status, then three (u32 byte count, raw bytes) records: the
+/// `NmPm4EmitConfig` (its tracker pointer is replaced on replay), the `NmPm4OqConfig` (0 bytes when
+/// none) and the LRZ tracker as it was before the emit (0 bytes when none); then the linear
+/// framebuffer adaptation armed for the emit (u32 promote count, u32 cooldown count, u64 probe VA,
+/// 16 u64 promote and 16 u64 cooldown signatures); then the raw CommandBatch bytes to the end.
+/// The dump goes to the system cache directory WindowServer owns, else the process's temporary
+/// directory; a process that can write neither (a sandbox) gets the site only.
+#[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
+fn emit_failure_detail(
+    rc: i32,
+    batch: &[u8],
+    as_gen: u64,
+    cfg: &NmPm4EmitConfig,
+    oq: Option<&NmPm4OqConfig>,
+    tracker_before: Option<&NmPm4LrzTracker>,
+    fb_adapt: &([u64; 16], u32, [u64; 16], u32, u64),
+) -> String {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static DUMPS: AtomicU32 = AtomicU32::new(0);
+    fn raw<T>(v: &T) -> &[u8] {
+        unsafe { core::slice::from_raw_parts((v as *const T).cast::<u8>(), core::mem::size_of::<T>()) }
+    }
+    let mut site = [0 as core::ffi::c_char; 96];
+    let mut ci = u32::MAX;
+    let mut op = 0u32;
+    let got = unsafe { nm_pm4_a740_take_last_failure(site.as_mut_ptr(), site.len(), &mut ci, &mut op) };
+    let site_str = if got == 1 {
+        unsafe { core::ffi::CStr::from_ptr(site.as_ptr()) }.to_string_lossy().into_owned()
+    } else {
+        String::from("-")
+    };
+    let mut out = format!(" site={} fci={} fop={}", site_str, ci as i64, op);
+    let n = DUMPS.fetch_add(1, Ordering::Relaxed);
+    if n >= 3 || batch.len() > (8 << 20) {
+        return out;
+    }
+    let mut d: Vec<u8> = Vec::with_capacity(batch.len() + 1024);
+    d.extend_from_slice(b"NMEMITF3");
+    d.extend_from_slice(&as_gen.to_le_bytes());
+    d.extend_from_slice(&rc.to_le_bytes());
+    let mut record = |bytes: &[u8]| {
+        d.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+        d.extend_from_slice(bytes);
+    };
+    record(raw(cfg));
+    record(oq.map(raw).unwrap_or(&[]));
+    record(tracker_before.map(raw).unwrap_or(&[]));
+    d.extend_from_slice(&fb_adapt.1.to_le_bytes());
+    d.extend_from_slice(&fb_adapt.3.to_le_bytes());
+    d.extend_from_slice(&fb_adapt.4.to_le_bytes());
+    for s in fb_adapt.0.iter().chain(fb_adapt.2.iter()) {
+        d.extend_from_slice(&s.to_le_bytes());
+    }
+    d.extend_from_slice(batch);
+    let name = format!("emit-fail-{}-{}.bin", std::process::id(), n);
+    for dir in [std::path::PathBuf::from("/private/var/tmp/NativeAdrenoMetal.cache"), std::env::temp_dir()] {
+        let path = dir.join(&name);
+        if std::fs::File::create(&path).and_then(|mut f| f.write_all(&d)).is_ok() {
+            out.push_str(&format!(" dump={}", path.display()));
+            break;
+        }
+    }
+    out
+}
+
 #[inline]
 fn build_nm_pm4_oq_config(oq_scratch: Option<(NmResourceToken, u64, u32)>) -> Option<NmPm4OqConfig> {
     let (scratch_token, scratch_va, scratch_bytes) = oq_scratch?;
@@ -239,7 +308,9 @@ unsafe extern "C" {
         opcode_out: *mut u32,
     ) -> i32;
     fn nm_pm4_a740_last_error_detail() -> *const core::ffi::c_char;
-    fn nm_pm4_a740_compile_pso_draw_state(
+    fn nm_pm4_a740_supports_chip(chip_id: u32) -> u32;
+    fn nm_pm4_a740_compile_pso_draw_state_for_chip(
+        chip_id: u32,
         pl: *const native_metal_schema::NmRenderPipelinePayload,
         mrt_ext: *const native_metal_schema::NmRenderPipelineMrtExtPayload,
         link_ext: *const native_metal_schema::NmRenderPipelineLinkageExtPayload,
@@ -248,7 +319,8 @@ unsafe extern "C" {
         out_capacity_words: u32,
         out_word_count: *mut u32,
     ) -> i32;
-    fn nm_pm4_a740_compile_pso_draw_state_binning(
+    fn nm_pm4_a740_compile_pso_draw_state_binning_for_chip(
+        chip_id: u32,
         pl: *const native_metal_schema::NmRenderPipelinePayload,
         mrt_ext: *const native_metal_schema::NmRenderPipelineMrtExtPayload,
         link_ext: *const native_metal_schema::NmRenderPipelineLinkageExtPayload,
@@ -1891,8 +1963,24 @@ pub extern "C" fn nm_v2_device_create(
             }
         };
 
-        let backend = match XnuAdrenoBackend::new(transport, 1) {
+        // On device the linked C++ emitter decides which chips open (Adreno 830 only in
+        // NM_PM4_ENABLE_A8XX builds), so a chip it cannot drive fails here, not at its first
+        // command buffer.
+        #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
+        let opened = XnuAdrenoBackend::new_for_emitter(transport, 1, |chip_id| {
+            (unsafe { nm_pm4_a740_supports_chip(chip_id) }) != 0
+        });
+        #[cfg(any(not(any(target_os = "macos", target_os = "ios")), test, feature = "host-mock"))]
+        let opened = XnuAdrenoBackend::new(transport, 1);
+        let backend = match opened {
             Ok(b) => b,
+            Err(backend_xnu_adreno::XnuAdrenoError::UnsupportedChip(chip_id)) => {
+                eprintln!(
+                    "[NM-V2-RUST] device_create: chip 0x{chip_id:08x} is not driven by this build \
+                     (Adreno 830 needs the pm4 emitter built with NM_PM4_ENABLE_A8XX=1)"
+                );
+                return NM_V2_ERR_UNSUPPORTED;
+            }
             Err(_) => return NM_V2_ERR_BACKEND,
         };
         unsafe {
@@ -1982,6 +2070,21 @@ pub extern "C" fn nm_v2_device_get_info(
         }
         NM_V2_OK
     })
+}
+
+/// Process-wide direct-kernel (Adreno 830) Submit retries after kIOReturnBusy, and submissions
+/// that still answered Busy after the retry bound. Null outputs are skipped.
+#[unsafe(no_mangle)]
+pub extern "C" fn nm_v2_submit_busy_stats(out_retries: *mut u64, out_failures: *mut u64) {
+    let (retries, failures) = backend_xnu_adreno::transport::direct_submit_busy_stats();
+    unsafe {
+        if !out_retries.is_null() {
+            *out_retries = retries;
+        }
+        if !out_failures.is_null() {
+            *out_failures = failures;
+        }
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -4723,7 +4826,7 @@ pub extern "C" fn nm_v2_resources_try_retire_for_reuse_batch(
     })
 }
 
-/// Pre-compile immutable A740 PSO state (`CP_SET_DRAW_STATE` group 0) at PSO creation time
+/// Pre-compile immutable PSO state (`CP_SET_DRAW_STATE` group 0) for the device's chip at PSO creation time
 /// using the exact same Rust `build_render_pipeline_args` schema conversion as inline draws.
 #[unsafe(no_mangle)]
 #[allow(clippy::too_many_arguments)]
@@ -4772,12 +4875,18 @@ pub extern "C" fn nm_v2_compile_pso_draw_state(
         let fs_va = fs_desc.gpu_addr.va;
         let pso_pl = pso.to_payload(vs_va, fs_va);
         let mrt_pl = ext.map(|e| e.to_payload());
+        // Register layout to compile for (a backend reporting no chip id gets the A740 layout).
+        let pso_chip_id = match g.backend.device_info().chip_id {
+            0 => ADRENO740_CHIP_ID,
+            c => c,
+        };
         drop(g);
 
         #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
         {
             let st = unsafe {
-                nm_pm4_a740_compile_pso_draw_state(
+                nm_pm4_a740_compile_pso_draw_state_for_chip(
+                    pso_chip_id,
                     &pso_pl,
                     mrt_pl.as_ref().map_or(core::ptr::null(), |m| m as *const _),
                     link.as_ref().map_or(core::ptr::null(), |l| l as *const _),
@@ -4795,7 +4904,7 @@ pub extern "C" fn nm_v2_compile_pso_draw_state(
         }
         #[cfg(not(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock"))))]
         {
-            let _ = (&pso_pl, &mrt_pl, &link, &ext2_opt);
+            let _ = (&pso_pl, &mrt_pl, &link, &ext2_opt, pso_chip_id);
             // Non-macOS / `cargo test` deterministic mock (real C++ compiler is verified by
             // `pm4_a740_test` + macOS ObjC++ host test linking `libpm4_a740.a`).
             if max_dwords < 4 {
@@ -4813,7 +4922,7 @@ pub extern "C" fn nm_v2_compile_pso_draw_state(
     })
 }
 
-/// Pre-compile immutable VS-only A740/A750 PSO state for HW-VSC BINNING_PASS (`CP_SET_DRAW_STATE` group 0).
+/// Pre-compile immutable VS-only PSO state for the device's chip for HW-VSC BINNING_PASS (`CP_SET_DRAW_STATE` group 0).
 #[unsafe(no_mangle)]
 #[allow(clippy::too_many_arguments)]
 pub extern "C" fn nm_v2_compile_pso_draw_state_binning(
@@ -4861,12 +4970,18 @@ pub extern "C" fn nm_v2_compile_pso_draw_state_binning(
         let fs_va = fs_desc.gpu_addr.va;
         let pso_pl = pso.to_payload(vs_va, fs_va);
         let mrt_pl = ext.map(|e| e.to_payload());
+        // Register layout to compile for (a backend reporting no chip id gets the A740 layout).
+        let pso_chip_id = match g.backend.device_info().chip_id {
+            0 => ADRENO740_CHIP_ID,
+            c => c,
+        };
         drop(g);
 
         #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
         {
             let st = unsafe {
-                nm_pm4_a740_compile_pso_draw_state_binning(
+                nm_pm4_a740_compile_pso_draw_state_binning_for_chip(
+                    pso_chip_id,
                     &pso_pl,
                     mrt_pl.as_ref().map_or(core::ptr::null(), |m| m as *const _),
                     link.as_ref().map_or(core::ptr::null(), |l| l as *const _),
@@ -4884,7 +4999,7 @@ pub extern "C" fn nm_v2_compile_pso_draw_state_binning(
         }
         #[cfg(not(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock"))))]
         {
-            let _ = (&pso_pl, &mrt_pl, &link, &ext2_opt);
+            let _ = (&pso_pl, &mrt_pl, &link, &ext2_opt, pso_chip_id);
             if max_dwords < 4 {
                 return NM_V2_ERR_INVALID_ARG;
             }
@@ -10997,14 +11112,10 @@ fn batch_commit_impl(
                             }
                             g.lrz_last_used = None;
                         }
-                        // A750: 12 MiB / 8 active slots = 1.5 MiB per LRZ slot (fits 4K 3840x2160
-                        // and 4096x4096 shadow maps). A740: 6 MiB / 12 active slots = 512 KiB/slot.
-                        let is_a750 = d.chip_id == native_metal_schema::ADRENO750_CHIP_ID;
-                        let lrz_scratch_bytes_cfg: u64 = if is_a750 {
-                            12 * 1024 * 1024
-                        } else {
-                            6 * 1024 * 1024
-                        };
+                        // A750 & A830: 12 MiB / 8 active slots = 1.5 MiB per LRZ slot (fits 4K
+                        // 3840x2160, Pad 2 Pro 3392x2400, and 4096x4096 3-slice A830 shadows).
+                        // A740: 6 MiB / 12 active slots = 512 KiB/slot.
+                        let (lrz_scratch_bytes_cfg, _) = lrz_scratch_config_for_chip(d.chip_id);
                         let req = ResourceAllocRequest {
                             kind: ResourceKind::Buffer as u16,
                             size_bytes: lrz_scratch_bytes_cfg,
@@ -11060,11 +11171,12 @@ fn batch_commit_impl(
                         _ => -1,
                     }
                 });
-                let is_a750 = d.chip_id == native_metal_schema::ADRENO750_CHIP_ID;
+                let is_gen3_vsc = d.chip_id == native_metal_schema::ADRENO750_CHIP_ID
+                    || d.chip_id == native_metal_schema::ADRENO830_CHIP_ID;
                 let vsc_disabled = if vsc_override >= 0 {
                     vsc_override != 0
                 } else {
-                    !is_a750
+                    !is_gen3_vsc
                 };
                 if !vsc_disabled {
                     let has_rp = opt_prepared.as_ref().map_or_else(
@@ -11092,11 +11204,11 @@ fn batch_commit_impl(
                             }
                             g.vsc_last_used = None;
                         }
-                        // A750: double-buffered 82 MiB VSC BO (2 x 41 MiB slots) for HW Concurrent
+                        // A750/A830: double-buffered 82 MiB VSC BO (2 x 41 MiB slots) for HW Concurrent
                         // Binning (BV + BR), zeroing only the 8 KiB size+state tail per slot.
                         // A740: 8..64 MiB (default 8 MiB, via `NATIVE_METAL_VSC_BO_MB`), fully zeroed.
                         const A750_VSC_SLOT_STRIDE: usize = 0x2900000;
-                        let vsc_bo_bytes_cfg: u64 = if is_a750 {
+                        let vsc_bo_bytes_cfg: u64 = if is_gen3_vsc {
                             (2 * A750_VSC_SLOT_STRIDE) as u64
                         } else {
                             static A740_VSC_BO_BYTES_CFG: std::sync::OnceLock<u64> =
@@ -11127,7 +11239,7 @@ fn batch_commit_impl(
                         if let Ok(desc) = g.backend.allocate_or_import(&req) {
                             if let Some((ptr, len)) = g.backend.bo_cpu_ptr(desc.token) {
                                 if !ptr.is_null() {
-                                    if is_a750 {
+                                    if is_gen3_vsc {
                                         // Only zero the VSC size + state tail (8 KiB @ +0x2800000) in both slots;
                                         // prim/draw streams are written by VSC_BINNING_START before any read.
                                         const VSC_META_OFF: usize = 0x2800000;
@@ -11655,8 +11767,7 @@ fn batch_commit_impl(
                 if lrz_reset_tracker {
                     **tr = NmPm4LrzTracker::default();
                 }
-                let is_a750 = d.chip_id == native_metal_schema::ADRENO750_CHIP_ID;
-                let active_slots: usize = if is_a750 { 8 } else { 12 };
+                let (_, active_slots) = lrz_scratch_config_for_chip(d.chip_id);
                 if lrz_scratch_va != 0 && lrz_scratch_bytes >= (active_slots as u32) * 0x2000 {
                     let slot_bytes = (lrz_scratch_bytes / (active_slots as u32)) & !0xFFF;
                     if tr.slot_bytes != slot_bytes || tr.slots[0].lrz_buf_va != lrz_scratch_va {
@@ -11735,6 +11846,9 @@ fn batch_commit_impl(
                     if fb_adapt_cfg.4 != 0 { 32 } else { 0 },
                 );
             }
+            // The tracker as the emit found it, for a failure dump (about 600 bytes).
+            let lrz_tracker_before: Option<NmPm4LrzTracker> =
+                if lrz_tracker_ptr.is_null() { None } else { Some(unsafe { *lrz_tracker_ptr }) };
             let rc = unsafe {
                 if let Some(ref oq) = oq_cfg {
                     nm_pm4_a740_emit_batch_inprocess_borrowed_with_oq(
@@ -11767,20 +11881,30 @@ fn batch_commit_impl(
                         core::ffi::CStr::from_ptr(p).to_str().unwrap_or("")
                     }
                 };
+                let fail_detail = emit_failure_detail(
+                    rc,
+                    &frozen.batch_bytes,
+                    as_gen,
+                    &cfg,
+                    oq_cfg.as_ref(),
+                    lrz_tracker_before.as_ref(),
+                    &fb_adapt_cfg,
+                );
                 if let Ok(mut g) = d.inner.lock() {
                     if pin_in_phase1 {
                         let freed = g.registry.unpin_prepared_leases(&frozen.leases);
                         g.finish_retired_tokens(freed);
                     }
                     g.last_error = format!(
-                        "nm_pm4_a740_emit_batch_inprocess status={} [{}] batch_bytes={} cmds={} leases={} gmem={} sysmem={}",
+                        "nm_pm4_a740_emit_batch_inprocess status={} [{}] batch_bytes={} cmds={} leases={} gmem={} sysmem={}{}",
                         rc,
                         pm4_detail,
                         frozen.batch_bytes.len(),
                         frozen.command_count,
                         frozen.leases.len(),
                         frozen.telemetry.gmem_pass_count,
-                        frozen.telemetry.sysmem_pass_count
+                        frozen.telemetry.sysmem_pass_count,
+                        fail_detail
                     );
                 }
                 d.checkin_wire_buf(core::mem::take(&mut frozen.batch_bytes));
@@ -11936,7 +12060,8 @@ fn batch_commit_impl(
             )
         });
         let has_imported_views = !g.imported_view_ids.is_empty() && frozen.leases.may_have_imported();
-        let owned_coherent = g.backend.owned_is_coherent();
+        // Owned views need no CPU clean when owned BOs are I/O coherent or write-combined for the CPU.
+        let owned_coherent = !g.backend.owned_needs_cpu_maint();
         if has_managed || has_views {
             if fast_phase3 && !has_managed && owned_coherent {
                 if used_unlocked && !has_imported_views {
@@ -21063,8 +21188,43 @@ mod tests {
         assert!(status_page_can_spin(FLAG_IRQ_RETIRE, 2, u32::MAX));
         assert!(!status_page_can_spin(FLAG_IRQ_RETIRE, u32::MAX, 2));
     }
+
+    #[test]
+    fn lrz_scratch_config_scales_for_a750_and_a830() {
+        assert_eq!(
+            lrz_scratch_config_for_chip(ADRENO740_CHIP_ID),
+            (6 * 1024 * 1024, 12)
+        );
+        assert_eq!(
+            lrz_scratch_config_for_chip(native_metal_schema::ADRENO750_CHIP_ID),
+            (12 * 1024 * 1024, 8)
+        );
+        assert_eq!(
+            lrz_scratch_config_for_chip(native_metal_schema::ADRENO830_CHIP_ID),
+            (12 * 1024 * 1024, 8)
+        );
+        // Verify per-slot capacity fits A830 3-slice LRZ for 4096x4096 (1,212,224 B < 1.5 MiB).
+        let (total, slots) = lrz_scratch_config_for_chip(native_metal_schema::ADRENO830_CHIP_ID);
+        assert!(total / (slots as u64) >= 1_212_224);
+    }
 }
 
+
+/// Per-chip LRZ scratch BO byte capacity and active cross-pass slot count.
+/// A750 and A830 use 12 MiB / 8 slots = 1.5 MiB/slot (fits 4K / 4096^2 shadows, including
+/// A830's 3-slice gen8 LRZ layout at 3392x2400 ~716 KiB and 4096^2 ~1.16 MiB);
+/// A740 uses 6 MiB / 12 slots = 512 KiB/slot. Mirrors `nm_pm4_lrz_active_slots`.
+#[allow(dead_code)]
+#[inline]
+pub(crate) const fn lrz_scratch_config_for_chip(chip_id: u32) -> (u64, usize) {
+    if chip_id == native_metal_schema::ADRENO750_CHIP_ID
+        || chip_id == native_metal_schema::ADRENO830_CHIP_ID
+    {
+        (12 * 1024 * 1024, 8)
+    } else {
+        (6 * 1024 * 1024, 12)
+    }
+}
 
 /// NATIVE_METAL_PROFILE_CTRS=1: capture A7xx SP/TP/UCHE perf counters alongside pass profiling.
 #[allow(dead_code)]

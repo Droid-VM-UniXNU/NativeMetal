@@ -14,6 +14,7 @@ extern "C" {
 
 #define NM_AIR_CHIP_ADRENO_740      UINT32_C(0x43050a01)
 #define NM_AIR_CHIP_ADRENO_750      UINT32_C(0x43051401)
+#define NM_AIR_CHIP_ADRENO_830      UINT32_C(0x44050001) /* SM8750, Mesa FD830 (A8XX, fd_dev_gen == 8) */
 #define NM_AIR_CABI_VERSION         UINT32_C(6) /* v6: runtime UBO integer-divisor specialization + global_addr_buffer_mask + is_constant_buffer */
 #define NM_AIR_MAX_SAMPLER_PREFETCH UINT32_C(4)
 #define NM_AIR_MAX_UBO_DIV_SPECS    UINT32_C(8)
@@ -90,7 +91,7 @@ enum NmAirReflectionFlags {
     NM_AIR_REFL_FS_NO_SIDE_EFFECTS = 1u << 23, /* FS has no memory/UAV writes (!writes_memory) */
     NM_AIR_REFL_FS_EMPTY           = 1u << 24, /* FS is empty (no outputs/prefetch/side/DS effects) */
     NM_AIR_REFL_CS_WRITES_3D_IMAGE = 1u << 25, /* CS writes 3D/array image (Mesa 38c71656 Z-first opt) */
-    NM_AIR_REFL_USES_SIMDGROUP_MATRIX = 1u << 26, /* Uses simdgroup_matrix_8x8 / async_copy (virtual 32-lane simdgroup) */
+    NM_AIR_REFL_USES_SIMDGROUP_MATRIX = 1u << 26, /* Compute kernel sees virtual 32-lane simdgroups (any subgroup op) */
     NM_AIR_REFL_CS_WGS_IDIV        = 1u << 27, /* Compute divides by workgroup_size */
     NM_AIR_REFL_CS_WGS_LOOP        = 1u << 28, /* Compute loop step/bound depends on workgroup_size */
 };

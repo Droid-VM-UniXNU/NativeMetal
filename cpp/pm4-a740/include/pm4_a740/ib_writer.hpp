@@ -95,6 +95,11 @@ constexpr uint32_t NM_CS_REFLECT_ROUND_ROBIN    = 1u << 8;
 constexpr uint32_t NM_CS_REFLECT_USES_SUBGROUPS = 1u << 9;
 constexpr uint32_t NM_CS_REFLECT_WRITES_3D_IMG  = 1u << 10;
 
+// Largest SP_*_CNTL_0.BRANCHSTACK value ir3 emits: ir3_shader_branchstack_hw() is
+// align(MIN2(branchstack, compiler->max_branchstack = 64), 2), so 64 is valid (the field is 7 bits).
+// A shader whose divergence depth reaches the cap reports exactly 64.
+constexpr uint32_t NM_MAX_BRANCHSTACK_HW = 64u;
+
 struct PersistentComputeState {
     bool valid = false;
     uint64_t shader_va = 0;
@@ -318,6 +323,8 @@ public:
     // IB1 words emitted so far across all segments. A record-only scratch writer (one segment,
     // no preamble) uses it to mark word offsets inside a recorded GMEM draw body.
     [[nodiscard]] uint32_t word_count() const { return static_cast<uint32_t>(batch_.words.size()); }
+    // The IB1 words emitted so far (`word_count()` of them), to read back what a helper just wrote.
+    [[nodiscard]] const uint32_t *word_data() const { return batch_.words.data(); }
     void patch_word(uint32_t word_index, uint32_t value) {
         if (word_index < batch_.words.size()) {
             batch_.words[word_index] = value;
@@ -559,6 +566,21 @@ public:
     }
     NmEmitStatus emit_context_reg_bunch(const std::pair<uint32_t, uint32_t> *reg_vals, size_t count);
     NmEmitStatus emit_context_reg_bunch(const std::vector<std::pair<uint32_t, uint32_t>> &reg_vals);
+    // Emit pre-validated register-write packets (PKT4 / CP_CONTEXT_REG_BUNCH only; no draw/barrier
+    // side effects). Preserves exact IbWriter state transitions of emitting those packets individually.
+    inline NmEmitStatus emit_reg_words(const uint32_t *words, uint32_t count) {
+        if (__builtin_expect(count == 0u, 0)) {
+            return NM_EMIT_OK;
+        }
+        if (__builtin_expect(!words, 0)) {
+            return NM_EMIT_ERR_INVALID_ARGUMENT;
+        }
+        break_sds_coalesce();
+        const NmEmitStatus st = claim_ib1_words(count);
+        if (__builtin_expect(st != NM_EMIT_OK, 0)) return st;
+        append_claimed_words(words, count);
+        return NM_EMIT_OK;
+    }
     NM_PM4_ALWAYS_INLINE NmEmitStatus emit_raw_words(const uint32_t *words, uint32_t count) {
         if (__builtin_expect(count == 0u, 0)) {
             return NM_EMIT_OK;
@@ -619,8 +641,10 @@ public:
 
     // Emit A740 barrier sequence (CP_EVENT_WRITE7 + CP_WAIT_MEM_WRITES + CP_WAIT_FOR_IDLE).
     NmEmitStatus emit_a740_barrier(bool flush_writes, bool invalidate_reads, bool clean_ccu);
-    // True unless NATIVE_METAL_DISABLE_FAST_SYNC is set (legacy full-barrier fallback).
-    static bool fast_sync_enabled();
+    // Heuristic barrier elision ("fast sync"). Off when NATIVE_METAL_DISABLE_FAST_SYNC is set (legacy
+    // full-barrier fallback) or on A8XX when NATIVE_METAL_A8XX_FAST_SYNC=0. UCHE/UBWC hazards on
+    // A750 and A8XX remain strictly guarded by has_ubwc_coherency_quirk().
+    [[nodiscard]] bool fast_sync_enabled() const;
     void set_barrier_origin(NmBarrierOrigin o) { barrier_origin_ = o; }
     [[nodiscard]] NmBarrierOrigin barrier_origin() const { return barrier_origin_; }
     NmEmitStatus emit_a740_barrier_ex(bool flush_writes, bool invalidate_reads, bool clean_ccu,
@@ -684,6 +708,79 @@ public:
     void invalidate_sysmem_fast_chain() { sysmem_fast_chain_ = false; }
     [[nodiscard]] uint32_t chip_id() const { return limits_.chip_id; }
     [[nodiscard]] bool is_a750() const { return limits_.chip_id == NM_ADRENO750_CHIP_ID; }
+    // Adreno 830: A8XX register layout (template <chip CHIP> = A8XX); A740/A750 are A7XX.
+    [[nodiscard]] bool is_a8xx() const { return limits_.chip_id == NM_ADRENO830_CHIP_ID; }
+    // Mesa a7xx_gen3 properties, which Adreno 830 inherits (FD830 = a7xx_base + a7xx_gen3 + a8xx_*):
+    // - ubwc_coherency_quirk: CACHE_FLUSH does not reliably clean + invalidate UCHE (Turnip
+    //   tu_cmd_buffer.cc ubwc_coherency_quirk), so UCHE is CACHE_CLEANed and then CACHE_INVALIDATE7d,
+    //   UBWC data is never assumed coherent through UCHE, and the barrier code takes the A750 rules.
+    // - has_abs_bin_mask: 5-dword CP_SET_BIN_DATA5_OFFSET with ABS_MASK + absolute slot mask.
+    // Barrier sites where the A750 rules elide *more* than A740 keep is_a750(), so A8XX gets the
+    // stricter side of every choice.
+    [[nodiscard]] bool has_ubwc_coherency_quirk() const { return is_a750() || is_a8xx(); }
+    [[nodiscard]] bool has_abs_bin_mask() const { return is_a750() || is_a8xx(); }
+    [[nodiscard]] bool has_generic_clear() const { return is_a750() || is_a8xx(); }
+    [[nodiscard]] bool has_concurrent_resolve() const { return is_a750() || is_a8xx(); }
+    [[nodiscard]] bool has_subpass_fence() const { return is_a750() || is_a8xx(); }
+    // CP_ALWAYS_ON_COUNTER (19.2 MHz) for CP_REG_TO_MEM timestamps: 0x980 on A6XX/A7XX, 0x8e7 on
+    // A8XX (Turnip reads it as __CP_ALWAYS_ON_COUNTER<CHIP>).
+    [[nodiscard]] uint32_t cp_always_on_counter_reg() const {
+#if NM_PM4_ENABLE_A8XX
+        if (is_a8xx()) return __CP_ALWAYS_ON_COUNTER<A8XX>({}).reg;
+#endif
+        return __CP_ALWAYS_ON_COUNTER<A7XX>({}).reg;
+    }
+    // Turnip emit_counter_barrier<CHIP>: the WFI before the CP reads a GPU counter (CP_REG_TO_MEM of
+    // CP_ALWAYS_ON_COUNTER) or ZPASS_DONE sample counts; A8XX also needs CP_BARRIER(1) after it.
+    // counter_barrier_dwords() is its size, for ensure_budget.
+    [[nodiscard]] uint32_t counter_barrier_dwords() const {
+#if NM_PM4_ENABLE_A8XX
+        if (is_a8xx()) return 3u;
+#endif
+        return 1u;
+    }
+    NmEmitStatus emit_counter_barrier() {
+        NmEmitStatus st = emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
+#if NM_PM4_ENABLE_A8XX
+        if (st == NM_EMIT_OK && is_a8xx()) {
+            const uint32_t one = 1u;
+            st = emit_pkt7(CP_BARRIER, &one, 1);
+        }
+#endif
+        return st;
+    }
+    // A8XX bin size beyond GRAS_SC_BIN_CNTL/RB_CNTL: TPL1, A2D and SP keep their own copy and every
+    // RB attachment has a GMEM dimension (Turnip tu6_emit_bin_size, CHIP >= A8XX; all eight MRTs and
+    // depth/stencil get the bin extent, 0 for SYSMEM). Callers emit it between RB_CNTL and
+    // RB_RESOLVE_CNTL_3 like Turnip. Nothing on A7XX.
+    template <chip CHIP>
+    NmEmitStatus emit_bin_size_extras(uint32_t bin_w, uint32_t bin_h) {
+        if constexpr (CHIP >= A8XX) {
+            NmEmitStatus st = emit_reg32(TPL1_BIN_SIZE(CHIP, .binw = bin_w, .binh = bin_h));
+            if (st != NM_EMIT_OK) return st;
+            st = emit_reg32(TPL1_A2D_BIN_SIZE(CHIP, .binw = bin_w, .binh = bin_h));
+            if (st != NM_EMIT_OK) return st;
+            st = emit_reg32(SP_BIN_SIZE(CHIP, .binw = bin_w, .binh = bin_h));
+            if (st != NM_EMIT_OK) return st;
+            uint32_t mrt_dims[8];
+            for (int i = 0; i < 8; i++) {
+                mrt_dims[i] = static_cast<uint32_t>(
+                    RB_MRT_GMEM_DIMENSION_REG(CHIP, i, .width = bin_w, .height = bin_h).value);
+            }
+            st = emit_pkt4(RB_MRT_GMEM_DIMENSION_REG(CHIP, 0).reg, mrt_dims, 8);
+            if (st != NM_EMIT_OK) return st;
+            const auto depth_dim = RB_DEPTH_GMEM_DIMENSION(CHIP, .width = bin_w, .height = bin_h);
+            const auto stencil_dim = RB_STENCIL_GMEM_DIMENSION(CHIP, .width = bin_w, .height = bin_h);
+            static_assert(RB_STENCIL_GMEM_DIMENSION(CHIP).reg == RB_DEPTH_GMEM_DIMENSION(CHIP).reg + 1u);
+            const uint32_t zs_dims[2] = {static_cast<uint32_t>(depth_dim.value),
+                                         static_cast<uint32_t>(stencil_dim.value)};
+            return emit_pkt4(depth_dim.reg, zs_dims, 2);
+        } else {
+            (void)bin_w;
+            (void)bin_h;
+            return NM_EMIT_OK;
+        }
+    }
     [[nodiscard]] bool concurrent_bin_active() const { return concurrent_bin_active_; }
     // Adreno 750 Concurrent Binning BV->BR on-chip synchronization barrier (Mesa tu_cmd_buffer.cc:518-558):
     // stalls BV until BR has completed all preceding work/cache cleans before BV reads BR-produced buffers.
@@ -708,7 +805,7 @@ private:
     static constexpr uint32_t kPostBarrierReserveDwordsA750 = 32;
     uint32_t post_barrier_reserve_dwords() const {
         if (!limits_.emit_ib1_preamble) return 0u;
-        return is_a750() ? kPostBarrierReserveDwordsA750 : kPostBarrierReserveDwordsA740;
+        return has_ubwc_coherency_quirk() ? kPostBarrierReserveDwordsA750 : kPostBarrierReserveDwordsA740;
     }
     static constexpr uint32_t kIb2AlignDwords = 16; // 64-byte alignment between IB1 & IB2 blocks
     static constexpr uint32_t kIb1PreambleDwordsA740 = 338;
@@ -722,12 +819,25 @@ private:
     }
     [[nodiscard]] uint32_t ib1_preamble_dwords() const {
         if (present_only_) return 15;
-        return is_a750() ? kIb1PreambleDwordsA750 : kIb1PreambleDwordsA740;
+        return (is_a750() || is_a8xx()) ? kIb1PreambleDwordsA750 : kIb1PreambleDwordsA740;
     }
     NmEmitStatus ensure_budget_slow(uint32_t worst_case_dwords, uint32_t new_bo_refs,
                                     uint32_t new_relocs, uint32_t segment_kind_flag,
                                     uint32_t extra_ib2_dwords);
     NmEmitStatus open_segment(bool is_continuation);
+    // Per-register-layout bodies of the public methods of the same name (ib_writer.cpp); the
+    // non-template methods pick the instantiation with NM_CHIP_DISPATCH.
+    template <chip CHIP> NmEmitStatus open_segment_for(bool is_continuation);
+    template <chip CHIP> NmEmitStatus ensure_a740_3d_static_init_for();
+    // Per-generation static register tables written by ensure_a740_3d_static_init_for() after
+    // SP_UPDATE_CNTL + WFI (A740/A750: raw magic + non-context regs; A8XX: Turnip
+    // tu6_init_static_regs<A8XX>, non-context regs are KMD-owned on gen8).
+    NmEmitStatus emit_a7xx_static_regs();
+    NmEmitStatus emit_a8xx_static_regs();
+    template <chip CHIP> NmEmitStatus emit_a750_vpc_attr_buf_for(bool gmem, bool already_both_threads);
+    template <chip CHIP> NmEmitStatus emit_compute_pipeline_state_for(const PersistentComputeState &state);
+    template <chip CHIP>
+    NmEmitStatus sync_compute_threadsize_for(bool thread128, uint32_t wg_tile_height, int wg_rast_z_first);
     NmEmitStatus close_current_segment(bool emit_post_barrier, bool is_final_segment = false);
     NM_PM4_NOINLINE void grow_words_slow(size_t needed) {
         size_t cap = batch_.words.capacity();
@@ -1005,7 +1115,12 @@ NmEmitStatus emit_render_pipeline_state_binning_dynamic(
 NmEmitStatus emit_viewport_scissor_state(IbWriter &writer, const NmViewportScissorPayload &pl);
 NmEmitStatus emit_viewports_scissors_state(IbWriter &writer, const NmViewportScissorPayload *pls,
                                            uint32_t count, uint32_t max_rt_w = 0, uint32_t max_rt_h = 0);
-NmEmitStatus emit_vertex_input_state(IbWriter &writer, const NmVertexInputPayload &pl);
+// A8XX PC_VS_INPUT_CNTL.SIDEBAND_CNT of a pipeline: how many VS system values (vertex id, instance
+// id) VFD writes besides the fetched attributes. Pass it to emit_vertex_input_state for the bound
+// pipeline; A740/A750 ignore it.
+uint32_t a8xx_vs_sideband_cnt(const NmRenderPipelinePayload &pl);
+NmEmitStatus emit_vertex_input_state(IbWriter &writer, const NmVertexInputPayload &pl,
+                                     uint32_t vs_sideband_cnt);
 NmEmitStatus emit_vertex_input_buffers_only(IbWriter &writer, const NmVertexInputPayload &pl);
 NmEmitStatus emit_depth_stencil_state(IbWriter &writer, const NmDepthStencilPayload &pl);
 NmEmitStatus emit_depth_bias_state(IbWriter &writer, float depth_bias, float slope_scale,
@@ -1133,10 +1248,11 @@ NmEmitStatus emit_draw_indexed_primitives_indirect(IbWriter &writer, uint32_t pr
                                                    bool emit_wfm = true,
                                                    bool emit_prim_restart = true);
 
-// Serialize a SegmentedBatch to a standard Mesa .rd file (chip_id = 0x43050a01)
+// Serialize a SegmentedBatch to a standard Mesa .rd file (RD_CHIP_ID = chip_id, A740 by default)
 // so every unit test can cross-check emitted PM4 with cffdump.
 NmEmitStatus serialize_segmented_batch_to_rd(const SegmentedBatch &batch,
                                              uint64_t base_ib_va,
-                                             std::vector<uint8_t> &rd_out);
+                                             std::vector<uint8_t> &rd_out,
+                                             uint32_t chip_id = NM_ADRENO740_CHIP_ID);
 
 } // namespace nm::pm4

@@ -3,6 +3,7 @@
 #include "air_to_nir/mtlb_parser.hpp"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cmath>
 #include <cstdio>
@@ -16,6 +17,8 @@
 
 #ifdef NM_AIR_HAS_MESA
 extern "C" {
+#include "nir_serialize.h"
+#include "util/blob.h"
 #include "util/half_float.h"
 #include "util/hash_table.h"
 /* Weak fallbacks for optional out-of-tree Mesa ir3 tuning hooks so NativeMetal
@@ -11190,6 +11193,66 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
     nir_shader *nir = built.nir;
     res.meta = std::move(built.meta);
 
+    // Tail duplication (STRUCT_TAIL) structures early-out CFGs without a pc variable, but on
+    // uber-shaders it can grow the code until ir3 spills (QuartzCore fixed_frag_*: 391 KB and
+    // 1 KB of pvtmem with it, 344 KB and no spill without). On gen8 also compile without it when
+    // the shader is huge or its first variant spills, and keep the version that spills less.
+    // Gen8 only, so A740/A750 binaries do not change.
+    static const bool s_no_tail_retry = []() {
+        const char *off = std::getenv("NM_AIR_NO_STRUCT_TAIL_RETRY");
+        const char *tail_off = std::getenv("NM_AIR_DISABLE_STRUCT_TAIL");
+        return (off && off[0] != '\0' && off[0] != '0') ||
+               (tail_off && tail_off[0] != '\0' && tail_off[0] != '0');
+    }();
+    static const bool s_log_tail = []() {
+        const char *e = std::getenv("NATIVE_METAL_LOG_STRUCT_TAIL");
+        return e && e[0] != '\0' && e[0] != '0';
+    }();
+    constexpr uint32_t kHugeNirInstrs = 20000u;
+    auto count_instrs = [](nir_shader *s) -> uint32_t {
+        uint32_t n = 0u;
+        nir_foreach_function_impl (impl, s) {
+            nir_foreach_block (block, impl) {
+                n += exec_list_length(&block->instr_list);
+            }
+        }
+        return n;
+    };
+    LoweringResult no_tail_res;
+    bool have_no_tail = false;
+    const uint32_t tail_instrs =
+        (compiler->gen >= 8u && !opts.no_struct_tail && !s_no_tail_retry && !legacy_v34_mode() &&
+         (entry.stage == AirStage::Fragment || entry.stage == AirStage::Compute))
+            ? count_instrs(nir)
+            : 0u;
+    // Compiles without tail duplication into no_tail_res. Returns false if that fails or the
+    // lowered NIR has the same size, i.e. nothing was duplicated. (The raw size says nothing about
+    // which one ends up smaller: pc-variable code is larger here and shrinks later.)
+    auto try_no_tail = [&]() -> bool {
+        LoweringOptions alt_opts = opts;
+        alt_opts.no_struct_tail = true;
+        NirBuildOutput probe = lower_air_to_nir(compiler, mod, entry, alt_opts);
+        const uint32_t alt_instrs =
+            (probe.status == NM_AIR_OK && probe.nir) ? count_instrs(probe.nir) : tail_instrs;
+        if (probe.nir) ralloc_free(probe.nir);
+        if (alt_instrs == tail_instrs) return false;
+        no_tail_res = compile_air_entry_to_ir3(mesa_ir3_compiler, chip_id, mod, entry, alt_opts,
+                                               mesa_ir3_safe_compiler);
+        have_no_tail = no_tail_res.status == NM_AIR_OK;
+        if (s_log_tail) {
+            std::fprintf(stderr, "[NM-AIR] NO-TAIL fn=%s nir=%u->%u st=%d pvt=%u waves=%u bytes=%zu\n",
+                         entry.func_name.c_str(), tail_instrs, alt_instrs,
+                         static_cast<int>(no_tail_res.status), no_tail_res.reflection.pvtmem_size_bytes,
+                         no_tail_res.reflection.max_waves, no_tail_res.ir3_bytes.size());
+        }
+        return have_no_tail;
+    };
+    const bool huge_with_tail = tail_instrs >= kHugeNirInstrs;
+    if (huge_with_tail && try_no_tail() && no_tail_res.reflection.pvtmem_size_bytes == 0u) {
+        ralloc_free(nir);
+        return no_tail_res;
+    }
+
 #ifndef NDEBUG
     nir_validate_shader(nir, "air-to-nir raw");
 #endif
@@ -11558,7 +11621,13 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
         return 0ULL;
     }();
     struct ir3_shader_options sh_opts{};
-    if ((entry.stage == AirStage::Fragment && res.meta.uses_subgroups) ||
+    // Gen8 (A8XX) has no double threadsize: dual-wave dispatch replaces THREAD128, and the PM4
+    // emitter rejects a THREAD128 reflection there. ir3 itself never checks
+    // supports_double_threadsize, so restrict the wavesize up front the way Turnip does
+    // (tu_shader.cc: !expose_double_threadsize -> IR3_SINGLE_ONLY). Every W128 retry below
+    // requires IR3_SINGLE_OR_DOUBLE or a double-threadsize variant, so they stay off too.
+    if (!compiler->info->props.supports_double_threadsize ||
+        (entry.stage == AirStage::Fragment && res.meta.uses_subgroups) ||
         (s_small_tpg_single && tpg_total >= 1ULL && tpg_total <= 64ULL)) {
         // Force single wavesize (64) for FS subgroup shaders so nir_load_subgroup_size
         // folds to immediate 64 and 64-bit ballots never truncate lanes, and for <=64-thread
@@ -11653,6 +11722,58 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
             ? nir_shader_clone(nullptr, nir)
             : nullptr;
 
+    // The fallbacks below were tuned for chips where W64 means "lost W128". With one legal wavesize
+    // (every gen8 shader, FS with subgroups) W64 is the only outcome, so a recompile can win only
+    // through less spilling or more waves. Two cases can then be skipped without changing the
+    // binary: a variant that has no spill at the hardware wave limit, and a fallback whose NIR is
+    // identical to one already compiled (ir3 is deterministic).
+    const bool single_wavesize = sh_opts.real_wavesize == IR3_SINGLE_ONLY;
+    static const bool s_no_retry_skip = []() {
+        const char *e = std::getenv("NM_AIR_NO_RETRY_SKIP");
+        return e && e[0] != '\0' && e[0] != '0';
+    }();
+    const bool retry_skip = single_wavesize && !s_no_retry_skip;
+    struct TriedNir {
+        std::array<uint8_t, 32> hash;
+        uint32_t pvtmem_size;
+        int max_waves;
+    };
+    std::vector<TriedNir> tried_nirs;
+    using NirHash = std::array<uint8_t, 32>;
+    auto hash_nir = [&](const nir_shader *n) -> NirHash {
+        NirHash h{};
+        if (!retry_skip || (entry.stage != AirStage::Compute && entry.stage != AirStage::Fragment)) {
+            return h;
+        }
+        struct blob b;
+        blob_init(&b);
+        nir_serialize(&b, n, /*strip=*/true);
+        if (!b.out_of_memory) sha256_bytes(b.data, b.size, h.data());
+        blob_finish(&b);
+        return h;
+    };
+    auto note_tried = [&](const NirHash &h, const struct ir3_shader_variant *tv) {
+        if (h == NirHash{} || !tv) return;
+        tried_nirs.push_back({h, tv->pvtmem_size, static_cast<int>(tv->info.max_waves)});
+    };
+    // True when `h` was compiled before and that result does not beat `cur` under the loosest
+    // acceptance rule used below (less spill, or equal spill and more waves).
+    auto known_no_better = [&](const NirHash &h, const struct ir3_shader_variant *cur) -> bool {
+        if (h == NirHash{}) return false;
+        for (const TriedNir &t : tried_nirs) {
+            if (t.hash != h) continue;
+            return t.pvtmem_size > cur->pvtmem_size ||
+                   (t.pvtmem_size == cur->pvtmem_size &&
+                    t.max_waves <= static_cast<int>(cur->info.max_waves));
+        }
+        return false;
+    };
+    auto at_wave_limit = [&](const struct ir3_shader_variant *cur) -> bool {
+        return retry_skip && cur->pvtmem_size == 0u &&
+               static_cast<uint32_t>(std::max<int>(0, cur->info.max_waves)) >= compiler->info->max_waves;
+    };
+    const NirHash first_hash = hash_nir(nir);
+
     // ir3_shader_from_nir takes ownership of `nir`!
     struct ir3_shader *shader = ir3_shader_from_nir(compiler, nir, &sh_opts);
     if (!shader) {
@@ -11687,6 +11808,22 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
         res.status = NM_AIR_ERR_IR3_COMPILE_FAILED;
         res.error_detail = "ir3_shader_get_variant failed to emit Adreno 740 IR3 binary";
         return res;
+    }
+
+    note_tried(first_hash, v);
+
+    if (tail_instrs != 0u && !huge_with_tail && v->pvtmem_size > 0u && try_no_tail() &&
+        no_tail_res.reflection.pvtmem_size_bytes == 0u) {
+        ir3_shader_destroy(shader);
+        if (pre_lsr_unroll_nir) ralloc_free(pre_lsr_unroll_nir);
+        if (pre_licm_nir) ralloc_free(pre_licm_nir);
+        if (pre_f2f32_phi_nir) ralloc_free(pre_f2f32_phi_nir);
+        if (pre_hoist_nir) ralloc_free(pre_hoist_nir);
+        if (pre_global_ir3_nir) ralloc_free(pre_global_ir3_nir);
+        if (spill_retry_nir) ralloc_free(spill_retry_nir);
+        if (w128_retry_nir) ralloc_free(w128_retry_nir);
+        if (safe_delay_nir) ralloc_free(safe_delay_nir);
+        return no_tail_res;
     }
 
     struct ir3_shader_options final_sh_opts = sh_opts;
@@ -11738,12 +11875,17 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
                 eligible_occ_clone ? nir_shader_clone(nullptr, pre_global_ir3_nir) : nullptr;
             nir_shader *alt_single_clone =
                 eligible_single_on_spill ? nir_shader_clone(nullptr, pre_global_ir3_nir) : nullptr;
-            struct ir3_shader *s_alt = ir3_shader_from_nir(compiler, pre_global_ir3_nir, &sh_opts);
+            const NirHash alt_hash = hash_nir(pre_global_ir3_nir);
+            const bool alt_known = known_no_better(alt_hash, v);
+            if (alt_known) ralloc_free(pre_global_ir3_nir);
+            struct ir3_shader *s_alt =
+                alt_known ? nullptr : ir3_shader_from_nir(compiler, pre_global_ir3_nir, &sh_opts);
             pre_global_ir3_nir = nullptr;
             struct ir3_shader_variant *v_alt = nullptr;
             struct ir3_shader_options alt_opts = sh_opts;
             if (s_alt) {
                 v_alt = ir3_shader_get_variant(s_alt, &key, false, opts.capture_disasm, nullptr, nullptr);
+                note_tried(alt_hash, v_alt);
                 if (alt_single_clone && v_alt && v_alt->info.double_threadsize && v_alt->pvtmem_size > 0u) {
                     struct ir3_shader_options single_opts = sh_opts;
                     single_opts.api_wavesize = IR3_SINGLE_ONLY;
@@ -11794,10 +11936,10 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
     // W128 to W64, recompile from pre_hoist_nir using conservative v47 hoisting and adopt it
     // whenever it strictly reduces pvtmem_size or restores W128 with zero spilling.
     if (pre_hoist_nir) {
-        const bool check_cons =
-            (v->pvtmem_size > 0u) ||
-            (v->info.max_reg >= 28) ||
-            (entry.stage == AirStage::Fragment && !v->info.double_threadsize && v->info.max_reg <= 16);
+        const bool check_cons = !at_wave_limit(v) &&
+            ((v->pvtmem_size > 0u) ||
+             (v->info.max_reg >= 28) ||
+             (entry.stage == AirStage::Fragment && !v->info.double_threadsize && v->info.max_reg <= 16));
         if (check_cons) {
             // Try progressively tighter mid-budget aggressive hoists (160, then 80 scalars)
             // when aggressive hoisting spilled or blew up register footprint (e.g. SNL FS228
@@ -11812,12 +11954,18 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
                 lower_ssbo_aligned_offset_shift(mid_nir);
                 if (!legacy_v34_mode()) loop_iv_strength_reduce(mid_nir);
                 mark_nonuniform_bindless_accesses(mid_nir);
+                const NirHash mid_hash = hash_nir(mid_nir);
+                if (known_no_better(mid_hash, v)) {
+                    ralloc_free(mid_nir);
+                    return;
+                }
                 nir_shader *mid_safe = (safe_delay_nir != nullptr) ? nir_shader_clone(nullptr, mid_nir) : nullptr;
                 nir_shader *mid_w128 = eligible_occ_clone ? nir_shader_clone(nullptr, mid_nir) : nullptr;
                 struct ir3_shader *s_mid = ir3_shader_from_nir(compiler, mid_nir, &sh_opts);
                 struct ir3_shader_variant *v_mid = s_mid
                     ? ir3_shader_get_variant(s_mid, &key, false, opts.capture_disasm, nullptr, nullptr)
                     : nullptr;
+                note_tried(mid_hash, v_mid);
                 const bool mid_better =
                     s_mid && v_mid && v_mid->bin && v_mid->info.size > 0 && v_mid->info.sizedwords > 0 &&
                     ((v_mid->pvtmem_size < v->pvtmem_size) ||
@@ -11859,10 +12007,10 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
                     try_mid_budget(64u);
                 }
             }
-            const bool still_check_cons =
-                (v->pvtmem_size > 0u) ||
-                (v->info.max_reg >= 28) ||
-                (entry.stage == AirStage::Fragment && !v->info.double_threadsize && v->info.max_reg <= 16);
+            const bool still_check_cons = !at_wave_limit(v) &&
+                ((v->pvtmem_size > 0u) ||
+                 (v->info.max_reg >= 28) ||
+                 (entry.stage == AirStage::Fragment && !v->info.double_threadsize && v->info.max_reg <= 16));
             if (!still_check_cons) {
                 ralloc_free(pre_hoist_nir);
                 pre_hoist_nir = nullptr;
@@ -11881,12 +12029,17 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
                 eligible_occ_clone ? nir_shader_clone(nullptr, pre_hoist_nir) : nullptr;
             nir_shader *cons_single_clone =
                 eligible_single_on_spill ? nir_shader_clone(nullptr, pre_hoist_nir) : nullptr;
-            struct ir3_shader *s_cons = ir3_shader_from_nir(compiler, pre_hoist_nir, &sh_opts);
+            const NirHash cons_hash = hash_nir(pre_hoist_nir);
+            const bool cons_known = known_no_better(cons_hash, v);
+            if (cons_known) ralloc_free(pre_hoist_nir);
+            struct ir3_shader *s_cons =
+                cons_known ? nullptr : ir3_shader_from_nir(compiler, pre_hoist_nir, &sh_opts);
             pre_hoist_nir = nullptr;
             struct ir3_shader_variant *v_cons = nullptr;
             struct ir3_shader_options cons_opts = sh_opts;
             if (s_cons) {
                 v_cons = ir3_shader_get_variant(s_cons, &key, false, opts.capture_disasm, nullptr, nullptr);
+                note_tried(cons_hash, v_cons);
                 if (cons_single_clone && v_cons && v_cons->info.double_threadsize && v_cons->pvtmem_size > 0u) {
                     struct ir3_shader_options single_opts = sh_opts;
                     single_opts.api_wavesize = IR3_SINGLE_ONLY;
@@ -11951,6 +12104,7 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
     // stays W128!), then dominates_exit-only LICM, then no-LICM if still regressed.
     if (pre_licm_nir) {
         auto needs_licm_fb = [&]() -> bool {
+            if (at_wave_limit(v)) return false;
             return (v->pvtmem_size > 0u) ||
                    (entry.stage == AirStage::Fragment && !v->info.double_threadsize && v->info.max_reg <= 16) ||
                    (v->info.max_waves <= 4);
@@ -11968,12 +12122,18 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
                 lower_ssbo_aligned_offset_shift(fb_nir);
                 if (!legacy_v34_mode()) loop_iv_strength_reduce(fb_nir);
                 mark_nonuniform_bindless_accesses(fb_nir);
+                const NirHash fb_hash = hash_nir(fb_nir);
+                if (known_no_better(fb_hash, v)) {
+                    ralloc_free(fb_nir);
+                    return;
+                }
                 nir_shader *fb_safe = (safe_delay_nir != nullptr) ? nir_shader_clone(nullptr, fb_nir) : nullptr;
                 nir_shader *fb_w128 = eligible_occ_clone ? nir_shader_clone(nullptr, fb_nir) : nullptr;
                 struct ir3_shader *s_fb = ir3_shader_from_nir(compiler, fb_nir, &sh_opts);
                 struct ir3_shader_variant *v_fb = s_fb
                     ? ir3_shader_get_variant(s_fb, &key, want_binning, opts.capture_disasm, nullptr, nullptr)
                     : nullptr;
+                note_tried(fb_hash, v_fb);
                 const bool fb_better =
                     s_fb && v_fb && v_fb->bin && v_fb->info.size > 0 && v_fb->info.sizedwords > 0 &&
                     ((v_fb->pvtmem_size < v->pvtmem_size) ||
@@ -12040,6 +12200,7 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
     // v338: Zero-spill / zero-occupancy-drop guard for promote_f2f32_loop_phis.
     if (pre_f2f32_phi_nir) {
         const bool already_max_occ =
+            at_wave_limit(v) ||
             (v->pvtmem_size == 0u && v->info.double_threadsize && v->info.max_waves >= 8);
         if (!already_max_occ) {
             nir_shader *fb_nir = pre_f2f32_phi_nir;
@@ -12051,12 +12212,16 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
             lower_ssbo_aligned_offset_shift(fb_nir);
             if (!legacy_v34_mode()) loop_iv_strength_reduce(fb_nir);
             mark_nonuniform_bindless_accesses(fb_nir);
+            const NirHash fb_hash = hash_nir(fb_nir);
+            const bool fb_known = known_no_better(fb_hash, v);
             nir_shader *fb_safe = (safe_delay_nir != nullptr) ? nir_shader_clone(nullptr, fb_nir) : nullptr;
             nir_shader *fb_w128 = eligible_occ_clone ? nir_shader_clone(nullptr, fb_nir) : nullptr;
-            struct ir3_shader *s_fb = ir3_shader_from_nir(compiler, fb_nir, &sh_opts);
+            if (fb_known) ralloc_free(fb_nir);
+            struct ir3_shader *s_fb = fb_known ? nullptr : ir3_shader_from_nir(compiler, fb_nir, &sh_opts);
             struct ir3_shader_variant *v_fb = s_fb
                 ? ir3_shader_get_variant(s_fb, &key, want_binning, opts.capture_disasm, nullptr, nullptr)
                 : nullptr;
+            note_tried(fb_hash, v_fb);
             const bool fb_better =
                 s_fb && v_fb && v_fb->bin && v_fb->info.size > 0 && v_fb->info.sizedwords > 0 &&
                 ((v_fb->pvtmem_size < v->pvtmem_size) ||
@@ -12099,6 +12264,7 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
     // or dropped wavesize/occupancy, recompile from pre_lsr_unroll_nir and adopt when better.
     if (pre_lsr_unroll_nir) {
         const bool already_max_occ =
+            at_wave_limit(v) ||
             (v->pvtmem_size == 0u && v->info.double_threadsize && v->info.max_waves >= 8);
         if (!already_max_occ) {
             nir_shader *fb_nir = pre_lsr_unroll_nir;
@@ -12138,7 +12304,9 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
             if (!legacy_v34_mode()) loop_iv_strength_reduce(fb_nir);
             mark_nonuniform_bindless_accesses(fb_nir);
             std::string fb_ssbo_err;
-            if (!has_illegal_8bit_or_unaligned_ssbo(fb_nir, fb_ssbo_err)) {
+            // Last user of the tried list, so this result is not recorded.
+            if (!known_no_better(hash_nir(fb_nir), v) &&
+                !has_illegal_8bit_or_unaligned_ssbo(fb_nir, fb_ssbo_err)) {
                 nir_shader *fb_safe = (safe_delay_nir != nullptr) ? nir_shader_clone(nullptr, fb_nir) : nullptr;
                 nir_shader *fb_w128 = eligible_occ_clone ? nir_shader_clone(nullptr, fb_nir) : nullptr;
                 struct ir3_shader *s_fb = ir3_shader_from_nir(compiler, fb_nir, &sh_opts);
@@ -12653,6 +12821,27 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
         }
     }
 
+    if (have_no_tail && no_tail_res.reflection.pvtmem_size_bytes < v->pvtmem_size) {
+        ir3_shader_destroy(shader);
+        return no_tail_res;
+    }
+
+    uint32_t max_waves = v->info.max_waves;
+    const bool variable_barrier = chip_id == NM_AIR_CHIP_ADRENO_830 &&
+        entry.stage == AirStage::Compute && v->local_size_variable &&
+        (v->has_barrier || v->shader->nir->info.uses_control_barrier);
+    if (variable_barrier) {
+        // All waves must be resident together. Round the final variant's
+        // register and branch-stack limit down to whole allocation units.
+        max_waves -= max_waves % compiler->info->wave_granularity;
+        if (!max_waves) {
+            ir3_shader_destroy(shader);
+            res.status = NM_AIR_ERR_IR3_COMPILE_FAILED;
+            res.error_detail = "invalid barrier wave occupancy";
+            return res;
+        }
+    }
+
     res.ir3_bytes.resize(v->info.size);
     std::memcpy(res.ir3_bytes.data(), v->bin, v->info.size);
 
@@ -12681,7 +12870,7 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
     refl.shared_size_bytes = v->shared_size;
     refl.pvtmem_size_bytes = v->pvtmem_size;
     refl.subgroup_size = v->info.subgroup_size;
-    refl.max_waves = v->info.max_waves;
+    refl.max_waves = max_waves;
     refl.local_size[0] = v->local_size[0] ? v->local_size[0] : res.meta.local_size[0];
     refl.local_size[1] = v->local_size[1] ? v->local_size[1] : res.meta.local_size[1];
     refl.local_size[2] = v->local_size[2] ? v->local_size[2] : res.meta.local_size[2];
@@ -12716,7 +12905,8 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
     if (res.meta.uses_simdgroup_matrix) refl.flags |= NM_AIR_REFL_USES_SIMDGROUP_MATRIX;
     if (entry.stage == AirStage::Compute && (v->cs.force_linear_dispatch || res.meta.uses_subgroups || res.meta.uses_simdgroup_matrix)) refl.flags |= NM_AIR_REFL_CS_FORCE_LINEAR;
     if (entry.stage == AirStage::Compute && v->cs.round_robin_mode)      refl.flags |= NM_AIR_REFL_CS_ROUND_ROBIN;
-    if (entry.stage == AirStage::Compute && v->has_barrier)              refl.flags |= NM_AIR_REFL_CS_HAS_BARRIER;
+    if (entry.stage == AirStage::Compute && (v->has_barrier || variable_barrier))
+        refl.flags |= NM_AIR_REFL_CS_HAS_BARRIER;
     if (entry.stage == AirStage::Compute && nir_cs_writes_3d_image)      refl.flags |= NM_AIR_REFL_CS_WRITES_3D_IMAGE;
     if (entry.stage == AirStage::Compute) {
         refl.flags |= (ubo_div_refl.flags & (NM_AIR_REFL_CS_WGS_IDIV | NM_AIR_REFL_CS_WGS_LOOP));

@@ -5,6 +5,7 @@
 //! Enforces Contract 5 (bounded NMRP RPC + chunked 32 MiB readback + fault/recovery)
 //! and Contract 7 (strict 8-class acceptance reporting; non-pass NEVER counted as pass).
 
+pub mod bench;
 pub mod report;
 pub mod rpc_client;
 pub mod sha256;
@@ -14,7 +15,8 @@ pub mod tiers;
 
 pub use report::{AcceptanceReport, CaseResult, ClassCounts};
 pub use rpc_client::{
-    verify_fault_isolation_and_recovery, FaultRecoveryReport, HelloInfo, NmrpClient,
+    verify_fault_isolation_and_recovery, verify_real_gpu_hang_recovery, FaultRecoveryReport,
+    GpuHangRecoveryReport, HelloInfo, NmrpClient,
     RpcClientError, RpcRemoteError, SubmitReply, NMRP_SAFE_CHUNK_BYTES,
 };
 pub use smoke_3d::{

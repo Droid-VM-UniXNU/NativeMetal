@@ -27,10 +27,11 @@ extern "C" {
 #define NM_PM4_LRZ_TRACKER_FLAG_DISABLE_CROSS_PASS (1u << 0)
 
 /* Active LRZ slot count inside NmPm4LrzTracker::slots[NM_PM4_LRZ_MAX_SLOTS]:
- * A750 uses 8 slots x 1.5 MiB = 12 MiB (fits 4K / 4096^2 shadows);
+ * A750 and A830 use 8 slots x 1.5 MiB = 12 MiB (fits 4K / 4096^2 shadows, including A830's
+ * 3-slice gen8 LRZ layout at 3392x2400 ~716 KiB and 4096^2 ~1.16 MiB);
  * A740 uses 12 slots x 512 KiB = 6 MiB. */
 static inline uint32_t nm_pm4_lrz_active_slots(uint32_t chip_id) {
-    return (chip_id == NM_ADRENO750_CHIP_ID) ? 8u : 12u;
+    return (chip_id == NM_ADRENO750_CHIP_ID || chip_id == NM_ADRENO830_CHIP_ID) ? 8u : 12u;
 }
 
 typedef struct NmPm4LrzSlot {
@@ -154,6 +155,16 @@ int nm_pm4_a740_take_last_failure(char *site_out, size_t site_cap,
 /* Export a SegmentedResult to a Mesa .rd file on disk for offline cffdump verification. */
 NmEmitStatus nm_pm4_a740_write_rd(const NmPm4SegmentedResult *result, uint64_t base_ib_va,
                                   const char *out_path);
+/* Same, tagging the .rd with `chip_id` (RD_CHIP_ID) so cffdump decodes that chip's registers;
+ * nm_pm4_a740_write_rd() is this with NM_ADRENO740_CHIP_ID. */
+NmEmitStatus nm_pm4_a740_write_rd_for_chip(const NmPm4SegmentedResult *result, uint64_t base_ib_va,
+                                           const char *out_path, uint32_t chip_id);
+
+/* 1 when this build emits command streams for `chip_id`: Adreno 740 and 750 always, Adreno 830
+ * only in NM_PM4_ENABLE_A8XX bring-up builds; 0 for anything else. Every emit entry point refuses
+ * (NM_EMIT_ERR_UNSUPPORTED_FEATURE) the chips this returns 0 for, so a device can be refused at
+ * open instead of at its first command buffer. */
+uint32_t nm_pm4_a740_supports_chip(uint32_t chip_id);
 
 /* Pre-compile the immutable subset of a render pipeline's A740 register state into raw PM4
  * dwords for upload into a persistent state segment bound via `CP_SET_DRAW_STATE` (group_id=0).
@@ -170,6 +181,28 @@ NmEmitStatus nm_pm4_a740_compile_pso_draw_state(
 /* Pre-compile the immutable VS-only subset of a render pipeline for HW-VSC BINNING_PASS
  * (`CP_SET_DRAW_STATE` group_id=0, paired inline with `emit_render_pipeline_state_binning_dynamic`). */
 NmEmitStatus nm_pm4_a740_compile_pso_draw_state_binning(
+    const NmRenderPipelinePayload *pl,
+    const NmRenderPipelineMrtExtPayload *mrt_ext,
+    const NmRenderPipelineLinkageExtPayload *link_ext,
+    const NmRenderPipelineExt2Payload *ext2,
+    uint32_t *out_words,
+    uint32_t out_capacity_words,
+    uint32_t *out_word_count);
+
+/* Same two, compiled for `chip_id`'s register layout: Adreno 740/750 (A7XX state, what the two
+ * functions above always produce) or, in NM_PM4_ENABLE_A8XX builds, Adreno 830 (A8XX state).
+ * Returns NM_EMIT_ERR_UNSUPPORTED_FEATURE for any other chip. */
+NmEmitStatus nm_pm4_a740_compile_pso_draw_state_for_chip(
+    uint32_t chip_id,
+    const NmRenderPipelinePayload *pl,
+    const NmRenderPipelineMrtExtPayload *mrt_ext,
+    const NmRenderPipelineLinkageExtPayload *link_ext,
+    const NmRenderPipelineExt2Payload *ext2,
+    uint32_t *out_words,
+    uint32_t out_capacity_words,
+    uint32_t *out_word_count);
+NmEmitStatus nm_pm4_a740_compile_pso_draw_state_binning_for_chip(
+    uint32_t chip_id,
     const NmRenderPipelinePayload *pl,
     const NmRenderPipelineMrtExtPayload *mrt_ext,
     const NmRenderPipelineLinkageExtPayload *link_ext,

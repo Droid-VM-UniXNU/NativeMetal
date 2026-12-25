@@ -260,12 +260,34 @@ struct NmAirCompiler {
 #endif
 };
 
+namespace {
+
+// Mesa fd_dev_gen() each supported chip must resolve to (0 = unsupported). Adreno 830 (FD830) is
+// CHIP.A8XX but its GPUProps chain is [a7xx_base, a7xx_gen3, a8xx_base, a8xx_gen1]: it inherits
+// Adreno 750's a7xx_gen3 shader-feature set, and ir3 picks up the a8xx deltas (reg_size_vec4 96,
+// no double threadsize, dual-wave dispatch, SALU int-narrowing quirk, gen-8 delay slots) from
+// fd_dev_info on its own.
+unsigned nm_air_expected_gen(uint32_t chip_id) {
+    switch (chip_id) {
+    case NM_AIR_CHIP_ADRENO_740:
+    case NM_AIR_CHIP_ADRENO_750:
+        return 7;
+    case NM_AIR_CHIP_ADRENO_830:
+        return 8;
+    default:
+        return 0;
+    }
+}
+
+} // namespace
+
 extern "C" {
 
 NmAirStatus nm_air_compiler_create(uint32_t chip_id, NmAirCompiler **out_compiler) {
     if (!out_compiler) return NM_AIR_ERR_INVALID_ARGUMENT;
     *out_compiler = nullptr;
-    if (chip_id != NM_AIR_CHIP_ADRENO_740 && chip_id != NM_AIR_CHIP_ADRENO_750) {
+    const unsigned expected_gen = nm_air_expected_gen(chip_id);
+    if (expected_gen == 0u) {
         return NM_AIR_ERR_UNSUPPORTED_CHIP;
     }
 
@@ -276,20 +298,24 @@ NmAirStatus nm_air_compiler_create(uint32_t chip_id, NmAirCompiler **out_compile
 #ifdef NM_AIR_HAS_MESA
     ctx->dev_id.chip_id = chip_id;
     const struct fd_dev_info *info = fd_dev_info_raw(&ctx->dev_id);
-    if (!info || fd_dev_gen(&ctx->dev_id) != 7) {
+    if (!info || fd_dev_gen(&ctx->dev_id) != expected_gen) {
         std::free(ctx);
         return NM_AIR_ERR_UNSUPPORTED_CHIP;
     }
     ctx->dev_info = *info;
+    // Adreno 750 and newer (a7xx_gen3 props: A750, A830) share the preamble policies below;
+    // Adreno 740 (a7xx_gen2) keeps its erratum-driven opt-ins.
+    const bool a7xx_gen3_props = chip_id != NM_AIR_CHIP_ADRENO_740;
     // Compute shaders still upload CS driver params via ST6_CONSTANTS (wgoffsetConstid),
     // so keep load_shader_consts_via_preamble disabled on the compute ir3 compiler.
     ctx->dev_info.props.load_shader_consts_via_preamble = false;
     if (alias_rt_disabled()) {
         ctx->dev_info.props.has_alias_rt = false;
     }
-    if (chip_id == NM_AIR_CHIP_ADRENO_750) {
-        // Adreno 750 (a7xx_gen3) keeps early preambles enabled by default; allow opt-out via
-        // NM_AIR_DISABLE_EARLY_PREAMBLE=1 for A/B debugging.
+    if (a7xx_gen3_props) {
+        // Adreno 750 (a7xx_gen3) and Adreno 830 keep early preambles enabled by default (Mesa
+        // a7xx_base has_early_preamble=True); allow opt-out via NM_AIR_DISABLE_EARLY_PREAMBLE=1
+        // for A/B debugging.
         ctx->dev_info.props.has_early_preamble = !early_preamble_disabled();
     } else if (chip_id == NM_AIR_CHIP_ADRENO_740 &&
                (!a740_early_preamble_enabled() || early_preamble_disabled())) {
@@ -311,7 +337,7 @@ NmAirStatus nm_air_compiler_create(uint32_t chip_id, NmAirCompiler **out_compile
     // (mov + stsc), eliminating both CP_LOAD_STATE6(ST6_CONSTANTS, SS6_DIRECT) and SS6_INDIRECT for VS/FS
     // immediates while leaving VS driver params unchanged (ir3_nir_lower_driver_params_to_ubo.c:88).
     if (!preamble_consts_disabled() &&
-        (chip_id == NM_AIR_CHIP_ADRENO_750 ||
+        (a7xx_gen3_props ||
          (chip_id == NM_AIR_CHIP_ADRENO_740 && a740_preamble_consts_enabled()))) {
         ctx->dev_info_gfx.props.load_shader_consts_via_preamble = true;
     }
@@ -417,6 +443,16 @@ NmAirStatus nm_air_compiler_create(uint32_t chip_id, NmAirCompiler **out_compile
         apply_gfx_const_partition(ctx->ir3_safe);
         apply_gfx_const_partition(ctx->ir3_gfx);
         apply_gfx_const_partition(ctx->ir3_gfx_safe);
+    }
+    if (chip_id == NM_AIR_CHIP_ADRENO_830) {
+        // IR3 budgets variable-size barrier kernels for the worst-case group.
+        // Metal exposes a per-PSO limit, so do not spill to fit 16 waves. MPS
+        // still aborts the process when a stitched reduction cannot run 512
+        // threads per group, so keep 8 waves (24 full registers) resident.
+        // The no-SALU compiler only sees fixed 1x1x1.
+        constexpr unsigned kMinBarrierThreads = 512u;
+        ctx->ir3->max_variable_workgroup_size = kMinBarrierThreads;
+        ctx->ir3_safe->max_variable_workgroup_size = kMinBarrierThreads;
     }
     glsl_type_singleton_init_or_ref();
 #endif
@@ -614,7 +650,7 @@ const char *nm_air_compiler_revision(void) {
             return e && e[0] != '\0' && e[0] != '0';
         };
         // Keep default revision tag compact (< 180 bytes) so air_cache files stay well under limits.
-        std::string tag = "air-to-nir-v121-tpcap" + std::to_string(fstpcap) +
+        std::string tag = "air-to-nir-v122-tpcap" + std::to_string(fstpcap) +
                           "-w128r" + std::to_string(w128_cap) + "mw" + std::to_string(w128_minw) +
                           "w4i" + std::to_string(w128_w4i);
         if (force_fine_deriv) tag += "-finederiv";
@@ -627,6 +663,7 @@ const char *nm_air_compiler_revision(void) {
         if (env_off("NM_AIR_ADDR_IMUL24")) tag += "-noimul24";
         if (env_off("NM_AIR_SINK_LOOP_SFU")) tag += "-nosinksfu";
         if (env_off("NM_AIR_UBO_DIV_SPEC")) tag += "-noubodiv";
+        if (env_off("NM_AIR_CS_SIMD32")) tag += "-nosimd32";
         if (env_off("NM_AIR_PROMOTE_RO_SSBO_TO_UBO")) tag += "-noroubo";
         if (env_off("NM_AIR_SMALL_TPG_SINGLE")) tag += "-nosmtpg";
         if (env_off("NM_AIR_CS_SINGLE_LOW_OCC")) tag += "-nolowocc";

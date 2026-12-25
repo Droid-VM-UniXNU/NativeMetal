@@ -3459,6 +3459,15 @@ static inline NSUInteger nm_v2_desc_rotation(MTLTextureDescriptor *desc) {
     return ((NSUInteger (*)(id, SEL))objc_msgSend)(desc, sRotSel);
 }
 
+static inline BOOL nm_v2_desc_framebuffer_only(MTLTextureDescriptor *desc) {
+    // The accessor is private and its name differs between releases.
+    static const SEL sNames[] = {sel_registerName("framebufferOnly"), sel_registerName("isFramebufferOnly")};
+    for (SEL sel : sNames) {
+        if ([desc respondsToSelector:sel]) return ((BOOL (*)(id, SEL))objc_msgSend)(desc, sel);
+    }
+    return NO;
+}
+
 static inline uint8_t nm_v2_resolve_iosurface_rot_mode(NSUInteger rawRot,
                                                        size_t descW, size_t descH,
                                                        size_t surfW, size_t surfH) {
@@ -15056,12 +15065,11 @@ static void nm_v2_buffer_register_child_view(NMV2Buffer *buf, uint64_t viewTok) 
 
     const BOOL needsAlignShadow =
         ((bpr & 63u) != 0u) || (((parentRes.gpu_va + (uint64_t)offset) & 63ULL) != 0ULL);
-    // Only a read-only client raster can use a shadow on Gen8. Writable buffer
-    // views must alias the original bytes, including writes through other views.
+    // A view the GPU writes must alias the buffer's bytes, which a shadow does not. One it only reads takes
+    // the shadow, as on Gen7: the rows are copied again at every bind.
     if (needsAlignShadow && nm_adreno_chip_is_a8xx(nm_v2_device_chip_id(_device, _backendBox)) &&
-        !(_isHostImport && _isGpuRo && parentRes.cpu_ptr &&
-          !(desc.usage & (MTLTextureUsageRenderTarget | MTLTextureUsageShaderWrite)))) {
-        nm_v2_oslog_err("buf.newLinearTex -> nil (A830 unaligned view needs a read-only client raster mtlFmt=%lu %lux%lu "
+        (!parentRes.cpu_ptr || (desc.usage & (MTLTextureUsageRenderTarget | MTLTextureUsageShaderWrite)) != 0u)) {
+        nm_v2_oslog_err("buf.newLinearTex -> nil (Gen8 unaligned view must be read-only and CPU-visible mtlFmt=%lu %lux%lu "
                         "off=%lu bpr=%lu import=%d ro=%d usage=0x%lx)",
                         (unsigned long)desc.pixelFormat, (unsigned long)desc.width, (unsigned long)desc.height,
                         (unsigned long)offset, (unsigned long)bpr, (int)_isHostImport, (int)_isGpuRo,
@@ -15445,7 +15453,7 @@ static void nm_v2_buffer_register_child_view(NMV2Buffer *buf, uint64_t viewTok) 
     return MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite |
            MTLTextureUsageRenderTarget | MTLTextureUsagePixelFormatView;
 }
-- (BOOL)isFramebufferOnly { return NO; }
+- (BOOL)isFramebufferOnly { return nm_v2_desc_framebuffer_only(_desc); }
 - (BOOL)isDrawable { return (_iosurface != nullptr); }
 - (BOOL)isShareable { return (_iosurface != nullptr); }
 - (BOOL)allowGPUOptimizedContents { return YES; }

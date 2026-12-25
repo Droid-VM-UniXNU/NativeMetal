@@ -348,6 +348,14 @@ static bool contains(const std::string &s, const char *sub) {
     return s.find(sub) != std::string::npos;
 }
 
+static bool is_integer_op3(const std::string &op) {
+    for (const char *name : {"air.add_sat.", "air.sub_sat.", "air.hadd.", "air.rhadd.", "air.mul_hi.", "air.mad_hi.", "air.mad_sat.",
+                             "air.max3.", "air.min3."}) {
+        if (starts_with(op, name) && (contains(op, ".s.") || contains(op, ".u."))) return true;
+    }
+    return false;
+}
+
 static enum glsl_sampler_dim tex_dim_to_glsl(uint32_t d) {
     switch (d) {
         case 1: return GLSL_SAMPLER_DIM_1D;
@@ -8549,6 +8557,77 @@ private:
         }
         if (starts_with(op, "air.abs_diff.u.") && a0() && a1()) {
             out.ssa = nir_isub(&b_, nir_umax(&b_, a0(), a1()), nir_umin(&b_, a0(), a1()));
+            return true;
+        }
+        // max3/min3 and the saturating, halving and high-half integer functions (addsat, subsat, hadd, rhadd, mulhi, madhi, madsat).
+        if (is_integer_op3(op) && a0() && a1()) {
+            const bool is_signed = contains(op, ".s.");
+            nir_def *x = a0(), *y = a1();
+            const uint32_t bs = x->bit_size;
+            const auto max_of = [&](nir_def *p, nir_def *q) { return is_signed ? nir_imax(&b_, p, q) : nir_umax(&b_, p, q); };
+            const auto min_of = [&](nir_def *p, nir_def *q) { return is_signed ? nir_imin(&b_, p, q) : nir_umin(&b_, p, q); };
+            nir_def *zero = nir_imm_intN_t(&b_, 0, bs), *ones = nir_imm_intN_t(&b_, -1, bs);
+            // The signed limit on the side of v: INT_MIN when it is negative, INT_MAX otherwise.
+            const auto limit_of = [&](nir_def *v) {
+                return nir_ixor(&b_, nir_ishr_imm(&b_, v, static_cast<int>(bs - 1u)), nir_ushr_imm(&b_, ones, 1));
+            };
+            const auto widen = [&](nir_def *v) { return is_signed ? nir_i2i32(&b_, v) : nir_u2u32(&b_, v); };
+            const auto mul_hi = [&]() -> nir_def * {
+                if (bs >= 32u) return is_signed ? nir_imul_high(&b_, x, y) : nir_umul_high(&b_, x, y);
+                nir_def *p = nir_imul(&b_, widen(x), widen(y));
+                return nir_u2uN(&b_, nir_ushr_imm(&b_, p, static_cast<int>(bs)), bs);
+            };
+            if (starts_with(op, "air.add_sat.")) {
+                nir_def *sum = nir_iadd(&b_, x, y);
+                nir_def *over = is_signed ? nir_ilt(&b_, nir_iand(&b_, nir_ixor(&b_, x, sum), nir_ixor(&b_, y, sum)), zero)
+                                          : nir_ult(&b_, sum, x);
+                out.ssa = nir_bcsel(&b_, over, is_signed ? limit_of(x) : ones, sum);
+                return true;
+            }
+            if (starts_with(op, "air.sub_sat.")) {
+                nir_def *diff = nir_isub(&b_, x, y);
+                nir_def *over = is_signed ? nir_ilt(&b_, nir_iand(&b_, nir_ixor(&b_, x, y), nir_ixor(&b_, x, diff)), zero)
+                                          : nir_ult(&b_, x, y);
+                out.ssa = nir_bcsel(&b_, over, is_signed ? limit_of(x) : zero, diff);
+                return true;
+            }
+            if (starts_with(op, "air.hadd.") || starts_with(op, "air.rhadd.")) {
+                // (x + y) >> 1 without the carry; rhadd rounds up.
+                nir_def *differ = nir_ixor(&b_, x, y);
+                nir_def *half = is_signed ? nir_ishr_imm(&b_, differ, 1) : nir_ushr_imm(&b_, differ, 1);
+                out.ssa = starts_with(op, "air.hadd.") ? nir_iadd(&b_, nir_iand(&b_, x, y), half)
+                                                       : nir_isub(&b_, nir_ior(&b_, x, y), half);
+                return true;
+            }
+            if (starts_with(op, "air.mul_hi.")) {
+                out.ssa = mul_hi();
+                return true;
+            }
+            nir_def *z = a2();
+            if (!z) return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, "unsupported AIR/LLVM intrinsic: " + name);
+            if (starts_with(op, "air.max3.")) { out.ssa = max_of(max_of(x, y), z); return true; }
+            if (starts_with(op, "air.min3.")) { out.ssa = min_of(min_of(x, y), z); return true; }
+            if (starts_with(op, "air.mad_hi.")) { out.ssa = nir_iadd(&b_, mul_hi(), z); return true; }
+            // air.mad_sat: x * y + z is exact in 32 bits for the narrow types, and in a high and a low half for the others.
+            if (bs < 32u) {
+                nir_def *sum = nir_iadd(&b_, nir_imul(&b_, widen(x), widen(y)), widen(z));
+                const int64_t top = is_signed ? (1ll << (bs - 1u)) - 1 : (1ll << bs) - 1;
+                nir_def *r = min_of(sum, nir_imm_intN_t(&b_, top, 32));
+                if (is_signed) r = max_of(r, nir_imm_intN_t(&b_, -top - 1, 32));
+                out.ssa = nir_u2uN(&b_, r, bs);
+                return true;
+            }
+            nir_def *low = nir_imul(&b_, x, y);
+            nir_def *sum = nir_iadd(&b_, low, z);
+            nir_def *carry = nir_b2iN(&b_, nir_ult(&b_, sum, low), bs);
+            nir_def *high = nir_iadd(&b_, mul_hi(), carry);
+            if (!is_signed) {
+                out.ssa = nir_bcsel(&b_, nir_ine(&b_, high, zero), ones, sum);
+            } else {
+                high = nir_iadd(&b_, high, nir_ishr_imm(&b_, z, static_cast<int>(bs - 1u)));
+                nir_def *fits = nir_ieq(&b_, high, nir_ishr_imm(&b_, sum, static_cast<int>(bs - 1u)));
+                out.ssa = nir_bcsel(&b_, fits, sum, limit_of(high));
+            }
             return true;
         }
         if ((starts_with(op, "air.clz.") || starts_with(op, "llvm.ctlz.")) && a0()) {

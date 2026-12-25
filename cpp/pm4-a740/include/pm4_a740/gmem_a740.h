@@ -42,6 +42,10 @@ extern "C" {
  */
 #define NM_A830_GMEM_TOTAL_BYTES        UINT32_C(0x00C00000) /* 12 MiB */
 #define NM_A830_GMEM_USABLE_BYTES       UINT32_C(0x009CC000)
+/* Adreno 840 (0x44050a31, a8xx_gen2, 18 MiB GMEM, num_ccu=6): the GMEM-mode carve-outs of the 830, below 0x01200000. Its tile
+ * alignment and limits are the 830's. */
+#define NM_A840_GMEM_TOTAL_BYTES        UINT32_C(0x01200000) /* 18 MiB */
+#define NM_A840_GMEM_USABLE_BYTES       UINT32_C(0x00FCC000)
 #define NM_A830_TILE_MAX_W              UINT32_C(16416)
 #define NM_A830_TILE_MAX_H              UINT32_C(16384)
 #define NM_A740_TILE_ALIGN_W            UINT32_C(96)

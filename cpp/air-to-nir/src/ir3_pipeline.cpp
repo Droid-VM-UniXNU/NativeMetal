@@ -12827,7 +12827,7 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
     }
 
     uint32_t max_waves = v->info.max_waves;
-    const bool variable_barrier = chip_id == NM_AIR_CHIP_ADRENO_830 &&
+    const bool variable_barrier = (chip_id == NM_AIR_CHIP_ADRENO_830 || chip_id == NM_AIR_CHIP_ADRENO_840) &&
         entry.stage == AirStage::Compute && v->local_size_variable &&
         (v->has_barrier || v->shader->nir->info.uses_control_barrier);
     if (variable_barrier) {

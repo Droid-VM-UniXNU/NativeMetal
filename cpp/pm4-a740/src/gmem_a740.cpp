@@ -1550,16 +1550,19 @@ NmEmitStatus nm_a740_plan_gmem_tiles_mrt_for_chip_ex(uint32_t chip_id,
     const uint32_t tile_align_h = NM_A740_TILE_ALIGN_H;
     const uint32_t gmem_align = (1u << block_align_shift) * tile_align_w * tile_align_h;
     static_assert(nm::pm4::kA830GmemBytes == NM_A830_GMEM_TOTAL_BYTES &&
-                      nm::pm4::kA830GmemTileBytes == NM_A830_GMEM_USABLE_BYTES,
-                  "gmem_a740.h A830 GMEM constants must match chip_gmem.hpp carve-outs");
+                      nm::pm4::kA830GmemTileBytes == NM_A830_GMEM_USABLE_BYTES &&
+                      nm::pm4::kA840GmemBytes == NM_A840_GMEM_TOTAL_BYTES &&
+                      nm::pm4::kA840GmemCache.depth_ccu_offset == NM_A840_GMEM_USABLE_BYTES,
+                  "gmem_a740.h A8XX GMEM constants must match chip_gmem.hpp carve-outs");
     const uint32_t usable_gmem_bytes =
         (chip_id == NM_ADRENO830_CHIP_ID)   ? NM_A830_GMEM_USABLE_BYTES
+        : (chip_id == NM_ADRENO840_CHIP_ID) ? NM_A840_GMEM_USABLE_BYTES
         : (chip_id == NM_ADRENO750_CHIP_ID) ? NM_A750_GMEM_USABLE_BYTES
                                             : NM_A740_GMEM_USABLE_BYTES;
     const uint32_t tile_max_w =
-        (chip_id == NM_ADRENO830_CHIP_ID) ? NM_A830_TILE_MAX_W : NM_A740_TILE_MAX_W;
+        nm_adreno_chip_is_a8xx(chip_id) ? NM_A830_TILE_MAX_W : NM_A740_TILE_MAX_W;
     const uint32_t tile_max_h =
-        (chip_id == NM_ADRENO830_CHIP_ID) ? NM_A830_TILE_MAX_H : NM_A740_TILE_MAX_H;
+        nm_adreno_chip_is_a8xx(chip_id) ? NM_A830_TILE_MAX_H : NM_A740_TILE_MAX_H;
     uint32_t gmem_blocks = usable_gmem_bytes / gmem_align;
 
     uint32_t rem_cpp = cpp_total;
@@ -1596,7 +1599,7 @@ NmEmitStatus nm_a740_plan_gmem_tiles_mrt_for_chip_ex(uint32_t chip_id,
     // store a quarter of the screen. WindowServer layers many small cards on its linear target this way. Halving
     // the bin lets the empty-bin skip and the scissor clip drop far more of it.
     // NATIVE_METAL_A830_LINEAR_BIN_DIV=1 restores full-size bins.
-    if (chip_id == NM_ADRENO830_CHIP_ID && rp->color_count == 1u && !rp->has_depth_stencil &&
+    if (nm_adreno_chip_is_a8xx(chip_id) && rp->color_count == 1u && !rp->has_depth_stencil &&
         rp->sample_count <= 1u && rp->colors[0].layout == NM_LAYOUT_LINEAR &&
         rp->colors[0].load_action == NM_LOAD_ACTION_LOAD) {
         static const uint32_t bin_div = []() -> uint32_t {
@@ -1822,7 +1825,7 @@ static NmEmitStatus emit_gmem_pass_preamble_for(IbWriter &writer,
         const uint32_t gmem_ccu_offset =
             writer.is_a750() ? NM_A750_GMEM_COLOR_CCU_OFFSET : NM_A740_GMEM_COLOR_CCU_OFFSET;
         const auto ccu_cache =
-            nm::pm4::rb_ccu_cache_cntl<CHIP>(true, gmem_ccu_offset, CCU_CACHE_SIZE_EIGHTH);
+            nm::pm4::rb_ccu_cache_cntl<CHIP>(writer.chip_id(), true, gmem_ccu_offset, CCU_CACHE_SIZE_EIGHTH);
         st = writer.emit_reg32(ccu_cache);
         if (st != NM_EMIT_OK) return st;
     }
@@ -2308,7 +2311,7 @@ bool plan_gmem_vsc_pipes(const NmA740GmemTilePlan &plan,
                          uint32_t vsc_bo_bytes,
                          uint32_t chip_id) {
     out_vsc = {};
-    const bool is_gen3_vsc = (chip_id == NM_ADRENO750_CHIP_ID || chip_id == NM_ADRENO830_CHIP_ID);
+    const bool is_gen3_vsc = (chip_id == NM_ADRENO750_CHIP_ID || nm_adreno_chip_is_a8xx(chip_id));
     const uint32_t min_bo_bytes = is_gen3_vsc ? NM_A750_VSC_MIN_BO_BYTES : NM_A740_VSC_MIN_BO_BYTES;
     if (plan.tile_count_x == 0u || plan.tile_count_y == 0u || plan.total_tiles < 2u ||
         vsc_bo_bytes < min_bo_bytes) {
@@ -3742,7 +3745,7 @@ static NmEmitStatus emit_gmem_pass_epilogue_for(IbWriter &writer) {
 
     // 3. Restore canonical SYSMEM bin/window/CCU state so any subsequent Sysmem pass or A2D blit
     //    never inherits stale GMEM tile offsets or BINW/BINH.
-    const auto ccu_sys = nm::pm4::rb_ccu_cache_cntl<CHIP>(false, 0x180000u, CCU_CACHE_SIZE_FULL);
+    const auto ccu_sys = nm::pm4::rb_ccu_cache_cntl<CHIP>(writer.chip_id(), false, 0x180000u, CCU_CACHE_SIZE_FULL);
     const auto buf_sys = RB_BUFFER_CNTL(
         CHIP,
         .z_sysmem = true,

@@ -6337,6 +6337,11 @@ mod tests {
         assert_eq!(gmem_usable_bytes_for_chip(ADRENO830_CHIP_ID), ADRENO830_GMEM_USABLE_BYTES);
         assert_eq!(tile_max_for_chip(ADRENO740_CHIP_ID), (2016, 2032));
         assert_eq!(tile_max_for_chip(ADRENO830_CHIP_ID), (ADRENO830_TILE_MAX_W, ADRENO830_TILE_MAX_H));
+        assert_eq!(gmem_usable_bytes_for_chip(native_metal_schema::ADRENO840_CHIP_ID), 0x00FC_C000);
+        assert_eq!(
+            tile_max_for_chip(native_metal_schema::ADRENO840_CHIP_ID),
+            (ADRENO830_TILE_MAX_W, ADRENO830_TILE_MAX_H)
+        );
 
         let mk_rt = |w: u32, h: u32| {
             let stride = ((w * 4) + 255) & !255;

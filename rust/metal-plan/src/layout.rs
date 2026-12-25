@@ -5,7 +5,7 @@
 use native_metal_schema::{
     is_supported_adreno_chip, visibility_flags, ImageLayout, NmResourceDescriptor, PixelFormat,
     ADRENO740_CHIP_ID, ADRENO740_LINEAR_ALIGN_BGRA8, ADRENO740_LINEAR_ALIGN_RGBA16F,
-    ADRENO750_CHIP_ID, ADRENO830_CHIP_ID, GOP_SCANOUT_HEIGHT, GOP_SCANOUT_STRIDE_BYTES,
+    ADRENO750_CHIP_ID, ADRENO830_CHIP_ID, ADRENO840_CHIP_ID, GOP_SCANOUT_HEIGHT, GOP_SCANOUT_STRIDE_BYTES,
     GOP_SCANOUT_WIDTH,
 };
 
@@ -15,11 +15,14 @@ use native_metal_schema::{
 pub const ADRENO740_GMEM_USABLE_BYTES: u32 = 0x002F_4000; // 3 MiB - 48 KiB color CCU @ 0x2F4000
 pub const ADRENO750_GMEM_USABLE_BYTES: u32 = 0x002A_C000; // 3 MiB - 6*48 KiB VPC attr buf - 48 KiB color CCU
 pub const ADRENO830_GMEM_USABLE_BYTES: u32 = 0x009C_C000; // 12 MiB - gen8 VPC/CCU carve-outs (depth CCU @ 0x9CC000)
+pub const ADRENO840_GMEM_USABLE_BYTES: u32 = 0x00FC_C000; // 18 MiB - the same carve-outs (depth CCU @ 0xFCC000)
 
 #[inline]
 pub const fn gmem_usable_bytes_for_chip(chip_id: u32) -> u32 {
     if chip_id == ADRENO830_CHIP_ID {
         ADRENO830_GMEM_USABLE_BYTES
+    } else if chip_id == ADRENO840_CHIP_ID {
+        ADRENO840_GMEM_USABLE_BYTES
     } else if chip_id == ADRENO750_CHIP_ID {
         ADRENO750_GMEM_USABLE_BYTES
     } else {
@@ -35,7 +38,7 @@ pub const ADRENO830_TILE_MAX_H: u32 = 16384;
 
 #[inline]
 pub const fn tile_max_for_chip(chip_id: u32) -> (u32, u32) {
-    if chip_id == ADRENO830_CHIP_ID {
+    if native_metal_schema::is_a8xx_adreno_chip(chip_id) {
         (ADRENO830_TILE_MAX_W, ADRENO830_TILE_MAX_H)
     } else {
         (ADRENO740_TILE_MAX_W, ADRENO740_TILE_MAX_H)

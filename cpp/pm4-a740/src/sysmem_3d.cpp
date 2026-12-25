@@ -1499,7 +1499,7 @@ static NmEmitStatus emit_sysmem_render_pass_begin_mrt_for(IbWriter &writer, cons
     // Canonical A740 Sysmem CCU layout (0x180000 FULL, matching Mesa tu_cmd_buffer.cc:660-678,
     // gmem_a740.cpp:1840, and 360/360 golden Sysmem captures — NEVER GMEM carveout 0x2f4000!);
     // A8XX uses the Adreno 830 sysmem carve-outs (chip_gmem.hpp).
-    const auto ccu_cache = nm::pm4::rb_ccu_cache_cntl<CHIP>(false, 0x180000u, CCU_CACHE_SIZE_FULL);
+    const auto ccu_cache = nm::pm4::rb_ccu_cache_cntl<CHIP>(writer.chip_id(), false, 0x180000u, CCU_CACHE_SIZE_FULL);
     // All targets in SYSMEM (golden sub1:3077 RB_BUFFER_CNTL = 0x3ff).
     const auto buf_cntl = RB_BUFFER_CNTL(
         CHIP,
@@ -4609,7 +4609,7 @@ static bool lrz_layout_1x(uint32_t w, uint32_t h, LrzLayout1x &l) {
     l.fc_bytes = (nbx * nby + 7u) / 8u;
     uint32_t fc_max = 0u;
     if constexpr (CHIP >= A8XX) {
-        constexpr uint32_t kSlices = 3u;   // FD830 num_slices
+        constexpr uint32_t kSlices = 3u;   // num_slices of the 830 and of the 840 this tree takes
         constexpr uint32_t kBlockW = 192u; // lrz_block_sizes[num_slices - 1][MSAA_ONE]
         constexpr uint32_t kBlockH = 128u;
         const uint32_t sw = (w + kBlockW - 1u) / kBlockW;

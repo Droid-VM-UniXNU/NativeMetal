@@ -5,15 +5,23 @@ pub const ADRENO740_CHIP_ID: u32 = 0x4305_0A01;
 pub const ADRENO750_CHIP_ID: u32 = 0x4305_1401;
 /// Adreno 830 (SM8750): Mesa `FD830`, `CHIP.A8XX`; the id KGSL and the UniXNU/erhai kernels report.
 pub const ADRENO830_CHIP_ID: u32 = 0x4405_0001;
+/// Adreno 840 of 3 slices (SM8850): Mesa `a8xx_gen2`, `CHIP.A8XX`. The one of 2 slices, `0x44050a21`, is another part.
+pub const ADRENO840_CHIP_ID: u32 = 0x4405_0A31;
 
 /// Hardware generation (Mesa `fd_dev_info::chip`) of a chip this tree knows, or `None`.
 #[inline]
 pub const fn adreno_chip_generation(chip_id: u32) -> Option<u32> {
     match chip_id {
         ADRENO740_CHIP_ID | ADRENO750_CHIP_ID => Some(7),
-        ADRENO830_CHIP_ID => Some(8),
+        ADRENO830_CHIP_ID | ADRENO840_CHIP_ID => Some(8),
         _ => None,
     }
+}
+
+/// The chips with the A8XX register and descriptor layout (`nm_adreno_chip_is_a8xx`).
+#[inline]
+pub const fn is_a8xx_adreno_chip(chip_id: u32) -> bool {
+    matches!(adreno_chip_generation(chip_id), Some(8))
 }
 
 /// Chips the PM4 emitter drives end to end. Adreno 830 is known (`adreno_chip_generation`) but
@@ -323,6 +331,9 @@ mod tests {
         assert_eq!(adreno_chip_generation(ADRENO740_CHIP_ID), Some(7));
         assert_eq!(adreno_chip_generation(ADRENO750_CHIP_ID), Some(7));
         assert_eq!(adreno_chip_generation(ADRENO830_CHIP_ID), Some(8));
+        assert_eq!(adreno_chip_generation(ADRENO840_CHIP_ID), Some(8));
+        assert_eq!(adreno_chip_generation(0x4405_0A21), None);
+        assert!(is_a8xx_adreno_chip(ADRENO840_CHIP_ID) && !is_a8xx_adreno_chip(ADRENO750_CHIP_ID));
         assert_eq!(adreno_chip_generation(0), None);
         assert_eq!(adreno_chip_generation(0xffff_4405_0000u64 as u32), None);
 

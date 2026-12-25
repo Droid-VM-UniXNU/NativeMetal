@@ -186,6 +186,13 @@ pub mod direct {
         }
     }
 
+    /// Whether the kernel behind a `Query` answered on selector 1 speaks the direct table alone. A kernel of the tunnel ABI answers
+    /// there too, with the same record, but declares features the direct table has no bit for (owned coherence for one): it is to be
+    /// used through the tunnel, which has them.
+    pub const fn is_direct_kernel(kernel_flags: u32) -> bool {
+        kernel_flags & !(kernel_params_flags::HOST_IMPORT | kernel_params_flags::GPU_PRIVATE) == 0
+    }
+
     /// Read-only retired-fence page served by the direct `Sm8750Gpu` kext via
     /// `clientMemoryForType(MEMORY_TYPE)` with `kIOMapReadOnly` (`adreno830/NativeAdrenoABI.h`).
     pub mod fence_page {

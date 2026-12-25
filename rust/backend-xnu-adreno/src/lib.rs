@@ -6311,6 +6311,13 @@ mod tests {
         assert_eq!(direct::translate_params_flags(1 | 4), params_flags::HOST_IMPORT);
         assert_eq!(direct::translate_params_flags(4), 0);
         assert_eq!(direct::translate_params_flags(0xFFFF_FFFE), 0);
+        // A kernel of the tunnel ABI that also answers selector 1 (DroidVM's: import, owned coherence, coherent RW import).
+        assert!(direct::is_direct_kernel(1) && direct::is_direct_kernel(1 | 4));
+        let droidvm = params_flags::HOST_IMPORT | params_flags::OWNED_COHERENT | params_flags::IMPORT_RW_COHERENT;
+        assert!(!direct::is_direct_kernel(droidvm));
+        let q = NativeAdrenoAbiParams { flags: droidvm, ..Default::default() };
+        assert!(!crate::transport::direct_reply_is_from_direct_kernel(method::QUERY, as_bytes(&q)));
+        assert!(crate::transport::direct_reply_is_from_direct_kernel(method::GET_STATUS, as_bytes(&q)));
         let mut p = NativeAdrenoAbiParams { abi_version: 2, input_bits: 36, output_bits: 40, flags: 5, max_bo_bytes: 1 << 28 };
         direct_translate_reply(method::QUERY, as_bytes_mut(&mut p));
         assert_eq!(p, NativeAdrenoAbiParams { abi_version: 2, input_bits: 36, output_bits: 40, flags: 1, max_bo_bytes: 1 << 28 });

@@ -147,6 +147,17 @@ pub fn direct_translate_reply(abi_method: u32, output: &mut [u8]) {
     }
 }
 
+/// Whether a raw `Query` reply comes from a kernel of the direct table (`abi::direct::is_direct_kernel`); true for any other record.
+pub fn direct_reply_is_from_direct_kernel(abi_method: u32, output: &[u8]) -> bool {
+    const OFF: usize = crate::abi::direct::PARAMS_FLAGS_OFFSET;
+    if abi_method != method::QUERY || output.len() != size_of::<NativeAdrenoAbiParams>() {
+        return true;
+    }
+    let mut flags = [0u8; 4];
+    flags.copy_from_slice(&output[OFF..OFF + 4]);
+    crate::abi::direct::is_direct_kernel(u32::from_le_bytes(flags))
+}
+
 /// Which channels `IoKitAdrenoTransport::open` may use (`NATIVE_METAL_XNU_TRANSPORT`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChannelPolicy {
@@ -359,6 +370,9 @@ pub mod iokit {
                 method: abi_method,
                 status: kr,
             });
+        }
+        if !direct_reply_is_from_direct_kernel(abi_method, &output[..out_len]) {
+            return Err(XnuAdrenoError::UnsupportedMethod(abi_method));
         }
         direct_translate_reply(abi_method, &mut output[..out_len]);
         Ok(out_len)

@@ -2,12 +2,13 @@
 // Per-chip GMEM cache carve-outs for the chip-templated emitter: where the CCU caches and the VPC
 // attribute/position buffers live inside GMEM during SYSMEM and GMEM rendering (Mesa
 // fd6_gmem_config, fd6_calc_gmem_cache_offsets). A740/A750 keep their existing constants in
-// gmem_a740.h; A8XX values are Adreno 830's (the only A8XX chip the emitter accepts).
+// gmem_a740.h; an A8XX chip's are chosen by its id.
 #pragma once
 
 #include <array>
 #include <cstdint>
 
+#include "native_metal/resource_contract.h"
 #include "pm4_a740/mesa_a740_regs.hpp"
 
 namespace nm::pm4 {
@@ -74,9 +75,22 @@ static_assert(kA830GmemCache.vpc_bv_pos_buf_offset == 0x00bd0000u &&
 // returns, mirrored as NM_A830_GMEM_USABLE_BYTES in gmem_a740.h for the tile planner).
 inline constexpr uint32_t kA830GmemTileBytes = kA830GmemCache.depth_ccu_offset;
 
+// Adreno 840 (a8xx_gen2): 18 MiB of GMEM, num_ccu 6. Its sizes are the 830's, but for the depth CCU in SYSMEM mode: 192 KiB each, and
+// field value 3 means three quarters from a8xx_gen2 on.
+inline constexpr uint32_t kA840GmemBytes = 18u * 1024u * 1024u;
+inline constexpr GmemCacheConfig kA840SysmemCache = a8xx_gmem_cache_config(
+    kA840GmemBytes, 6u, 32u * 1024u, 128u * 1024u, 64u * 1024u, 128u * 1024u,
+    CCU_CACHE_SIZE_FULL, 192u * 1024u, CCU_CACHE_SIZE_THREE_QUARTER);
+inline constexpr GmemCacheConfig kA840GmemCache = a8xx_gmem_cache_config(
+    kA840GmemBytes, 6u, 32u * 1024u, 48u * 1024u, 24u * 1024u, 16u * 1024u,
+    CCU_CACHE_SIZE_EIGHTH, 256u * 1024u, CCU_CACHE_SIZE_FULL);
+static_assert(kA840SysmemCache.depth_ccu_offset == 0x00ed0000u && kA840GmemCache.depth_ccu_offset == 0x00fcc000u,
+              "a8xx_gen2 carve-outs of 18 MiB");
+
 template <chip CHIP>
-constexpr const GmemCacheConfig &gmem_cache_config(bool gmem) {
+constexpr const GmemCacheConfig &gmem_cache_config(uint32_t chip_id, bool gmem) {
     static_assert(CHIP >= A8XX, "A7XX carve-outs are the gmem_a740.h constants");
+    if (chip_id == NM_ADRENO840_CHIP_ID) return gmem ? kA840GmemCache : kA840SysmemCache;
     return gmem ? kA830GmemCache : kA830SysmemCache;
 }
 
@@ -101,21 +115,22 @@ inline std::array<struct fd_reg_pair, kVpcGmemBufRegCount> vpc_gmem_buf_regs(con
 
 // RB_CCU_CACHE_CNTL for SYSMEM (gmem = false) or GMEM rendering, Turnip emit_rb_ccu_cntl<CHIP>.
 // A7XX: depth CCU FULL at offset 0 plus the caller's colour CCU placement (the A740/A750 values
-// stay at the call sites); A8XX: the Adreno 830 carve-outs, with absolute offsets and the depth
+// stay at the call sites); A8XX: the carve-outs of `chip_id`, with absolute offsets and the depth
 // CCU moved out of the tile area too.
 template <chip CHIP>
-inline struct fd_reg_pair rb_ccu_cache_cntl(bool gmem, uint32_t a7xx_color_offset,
+inline struct fd_reg_pair rb_ccu_cache_cntl(uint32_t chip_id, bool gmem, uint32_t a7xx_color_offset,
                                             enum a6xx_ccu_cache_size a7xx_color_size) {
     if constexpr (CHIP >= A8XX) {
         (void)a7xx_color_offset;
         (void)a7xx_color_size;
-        const GmemCacheConfig &c = gmem_cache_config<CHIP>(gmem);
+        const GmemCacheConfig &c = gmem_cache_config<CHIP>(chip_id, gmem);
         return RB_CCU_CACHE_CNTL(CHIP,
                                  .depth_cache_size = c.depth_cache_fraction,
                                  .depth_offset = c.depth_ccu_offset,
                                  .color_cache_size = c.color_cache_fraction,
                                  .color_offset = c.color_ccu_offset, );
     } else {
+        (void)chip_id;
         (void)gmem;
         return RB_CCU_CACHE_CNTL(CHIP,
                                  .depth_offset_hi = 0,

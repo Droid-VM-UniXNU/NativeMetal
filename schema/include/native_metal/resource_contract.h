@@ -15,6 +15,12 @@ extern "C" {
 #define NM_ADRENO750_CHIP_ID              UINT32_C(0x43051401)
 /* Adreno 830 (SM8750, Mesa FD830, CHIP.A8XX): known chip, not yet driven by the PM4 emitter. */
 #define NM_ADRENO830_CHIP_ID              UINT32_C(0x44050001)
+/* Adreno 840 of 3 slices (SM8850, Mesa a8xx_gen2, CHIP.A8XX). The one of 2 slices, 0x44050a21, is another part. */
+#define NM_ADRENO840_CHIP_ID              UINT32_C(0x44050a31)
+/* The chips with the A8XX register and descriptor layout. What differs between them is their GMEM (chip_gmem.hpp). */
+static inline int nm_adreno_chip_is_a8xx(uint32_t chip_id) {
+    return chip_id == NM_ADRENO830_CHIP_ID || chip_id == NM_ADRENO840_CHIP_ID;
+}
 #define NM_ADRENO740_GMEM_BASE            UINT64_C(0x0000000001000000)
 #define NM_ADRENO740_GMEM_BYTES           UINT32_C(3145728)
 #define NM_ADRENO740_VA_START             UINT64_C(0x0000000100000000)

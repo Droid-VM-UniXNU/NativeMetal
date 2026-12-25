@@ -113,6 +113,11 @@ static std::vector<std::pair<uint32_t, uint32_t>> const_loads(const uint32_t *wo
     return out;
 }
 
+// The A8XX chip these tests emit for; build once more with NM_ADRENO840_CHIP_ID for the 840.
+#ifndef NM_TEST_A8XX_CHIP_ID
+#define NM_TEST_A8XX_CHIP_ID NM_ADRENO830_CHIP_ID
+#endif
+
 #if NM_PM4_ENABLE_A8XX
 // A8XX keeps extra copies of the bin size (Turnip tu6_emit_bin_size<A8XX>): every GRAS_SC_BIN_CNTL
 // write must come with TPL1/A2D/SP bin sizes and the per-attachment GMEM dimensions for the same bin.
@@ -144,14 +149,17 @@ static void check_a830_bin_size_regs(const uint32_t *words, uint32_t word_count,
 // only ever take the Adreno 830 SYSMEM or GMEM placement (never an A7XX offset), GMEM passes switch
 // to the GMEM one, and the KMD-owned RB_CCU_CNTL (0x8e07) is never written.
 static void check_a830_gmem_carveouts(const uint32_t *words, uint32_t word_count, bool expect_gmem) {
-    const nm::pm4::GmemCacheConfig &sys = nm::pm4::kA830SysmemCache;
-    const nm::pm4::GmemCacheConfig &gm = nm::pm4::kA830GmemCache;
+    const nm::pm4::GmemCacheConfig &sys = nm::pm4::gmem_cache_config<A8XX>(NM_TEST_A8XX_CHIP_ID, false);
+    const nm::pm4::GmemCacheConfig &gm = nm::pm4::gmem_cache_config<A8XX>(NM_TEST_A8XX_CHIP_ID, true);
     const uint32_t ccu_sys =
-        static_cast<uint32_t>(nm::pm4::rb_ccu_cache_cntl<A8XX>(false, 0u, CCU_CACHE_SIZE_FULL).value);
+        static_cast<uint32_t>(nm::pm4::rb_ccu_cache_cntl<A8XX>(NM_TEST_A8XX_CHIP_ID, false, 0u, CCU_CACHE_SIZE_FULL).value);
     const uint32_t ccu_gmem =
-        static_cast<uint32_t>(nm::pm4::rb_ccu_cache_cntl<A8XX>(true, 0u, CCU_CACHE_SIZE_FULL).value);
-    assert(ccu_sys == ((0x00870000u >> 12u << 16u) | (0x009f0000u >> 12u)));
-    assert(ccu_gmem == ((0x009cc000u >> 12u << 16u) | (0x00b4c000u >> 12u) |
+        static_cast<uint32_t>(nm::pm4::rb_ccu_cache_cntl<A8XX>(NM_TEST_A8XX_CHIP_ID, true, 0u, CCU_CACHE_SIZE_FULL).value);
+    const bool a840 = NM_TEST_A8XX_CHIP_ID == NM_ADRENO840_CHIP_ID;
+    assert(ccu_sys == (a840 ? (0x00ed0000u >> 12u << 16u) | (0x00ff0000u >> 12u) |
+                                  (static_cast<uint32_t>(CCU_CACHE_SIZE_THREE_QUARTER) << 30u)
+                            : (0x00870000u >> 12u << 16u) | (0x009f0000u >> 12u)));
+    assert(ccu_gmem == (((a840 ? 0x00fcc000u : 0x009cc000u) >> 12u << 16u) | ((a840 ? 0x0114c000u : 0x00b4c000u) >> 12u) |
                         (static_cast<uint32_t>(CCU_CACHE_SIZE_EIGHTH) << 14u)));
     const auto check = [&](uint32_t reg, uint32_t sys_v, uint32_t gmem_v) {
         const std::vector<uint32_t> w = reg_writes(words, word_count, reg);
@@ -389,7 +397,7 @@ void test_unsupported_chip_rejected() {
     present.inline_args[4] = NM_FMT_BGRA8_UNORM;
     const auto blob = build_batch(gen, {present}, {surface}, {{0, 0, 0, base, 1, 0}}, {}, {});
     // Bring-up builds (NM_PM4_ENABLE_A8XX) emit Adreno 830; everywhere else it is refused.
-    for (const uint32_t chip : {NM_PM4_ENABLE_A8XX ? UINT32_C(0x12345678) : NM_ADRENO830_CHIP_ID,
+    for (const uint32_t chip : {NM_PM4_ENABLE_A8XX ? UINT32_C(0x12345678) : NM_TEST_A8XX_CHIP_ID,
                                 UINT32_C(0x12345678), UINT32_C(0)}) {
         nm::pm4::IbLimits limits{};
         limits.chip_id = chip;
@@ -1150,7 +1158,7 @@ void test_phase3_layer1_sysmem_3d_and_negatives(const char *rd_3d_path) {
     {
         std::vector<uint32_t> chips{NM_ADRENO740_CHIP_ID, NM_ADRENO750_CHIP_ID};
 #if NM_PM4_ENABLE_A8XX
-        chips.push_back(NM_ADRENO830_CHIP_ID);
+        chips.push_back(NM_TEST_A8XX_CHIP_ID);
 #endif
         for (const uint32_t chip : chips) {
             for (const uint32_t bs : {64u, 65u}) {
@@ -1438,7 +1446,7 @@ void test_phase3_layer1_sysmem_3d_and_negatives(const char *rd_3d_path) {
     {
         // Bring-up builds: the same SYSMEM 3D batch for Adreno 830 (<rd_3d>.a830).
         NmPm4SegmentedResult r8{};
-        NmPm4EmitConfig cfg8{4096, 256, 1024, 128, NM_ADRENO830_CHIP_ID};
+        NmPm4EmitConfig cfg8{4096, 256, 1024, 128, NM_TEST_A8XX_CHIP_ID};
         assert(nm_pm4_a740_emit_batch(batch.data(), batch.size(), as_gen, &cfg8, &r8) == NM_EMIT_OK);
         check_a830_bin_size_regs(r8.words, r8.word_count, false);
         check_a830_gmem_carveouts(r8.words, r8.word_count, false);
@@ -1485,7 +1493,7 @@ void test_phase3_layer1_sysmem_3d_and_negatives(const char *rd_3d_path) {
         if (rd_3d_path) {
             const std::string rd8 = std::string(rd_3d_path) + ".a830";
             assert(nm_pm4_a740_write_rd_for_chip(&r8, 0x0000000109000000ULL, rd8.c_str(),
-                                                 NM_ADRENO830_CHIP_ID) == NM_EMIT_OK);
+                                                 NM_TEST_A8XX_CHIP_ID) == NM_EMIT_OK);
         }
         nm_pm4_a740_result_free(&r8);
         std::printf("PASS: A830 SYSMEM 3D batch emits with A8XX bin size registers, carve-outs and gen8 draw state\n");
@@ -1783,13 +1791,13 @@ void test_barrier_policy_per_chip() {
 #if NM_PM4_ENABLE_A8XX
     {
         nm::pm4::IbLimits l830{};
-        l830.chip_id = NM_ADRENO830_CHIP_ID;
+        l830.chip_id = NM_TEST_A8XX_CHIP_ID;
         const nm::pm4::IbWriter w830(l830);
         assert(w830.has_ubwc_coherency_quirk() && w830.has_abs_bin_mask() && w830.has_subpass_fence());
         assert(w830.fast_sync_enabled() == (env_a8xx_fast_sync && !env_no_fast_sync));
         for (const Flavour f : {Flavour::Full, Flavour::ComputeToUbwcFragment, Flavour::SafeUcheInvalidate}) {
             uint32_t dirty = ~0u;
-            const auto e = run(NM_ADRENO830_CHIP_ID, f, &dirty);
+            const auto e = run(NM_TEST_A8XX_CHIP_ID, f, &dirty);
             const int clean = index_of(e, CACHE_CLEAN);
             const int inv = index_of(e, CACHE_INVALIDATE7);
             assert(count_of(e, CACHE_FLUSH7) == 0u);
@@ -1802,7 +1810,7 @@ void test_barrier_policy_per_chip() {
         // Verify A830 GMEM FB-fetch barrier emits SUBPASS_FENCE when UCHE is clean.
         {
             nm::pm4::IbLimits l8f{};
-            l8f.chip_id = NM_ADRENO830_CHIP_ID;
+            l8f.chip_id = NM_TEST_A8XX_CHIP_ID;
             l8f.emit_ib1_preamble = false;
             nm::pm4::IbWriter wf(l8f);
             assert(wf.ensure_budget(64u, 0u, 0u, 0u) == NM_EMIT_OK);
@@ -1863,7 +1871,7 @@ void test_a830_descriptor_layouts() {
 
     // 2. Other chips are refused instead of getting the A7XX layout (A830 too, outside
     //    NM_PM4_ENABLE_A8XX builds).
-    for (const uint32_t chip : {NM_PM4_ENABLE_A8XX ? UINT32_C(0x12345678) : NM_ADRENO830_CHIP_ID,
+    for (const uint32_t chip : {NM_PM4_ENABLE_A8XX ? UINT32_C(0x12345678) : NM_TEST_A8XX_CHIP_ID,
                                 UINT32_C(0x12345678), UINT32_C(0)}) {
         uint32_t d[16];
         assert(nm_a740_pack_texture_descriptor_for_chip(chip, &lin, nullptr, 0.0f, d) ==
@@ -1883,7 +1891,7 @@ void test_a830_descriptor_layouts() {
     static_assert(nm::pm4::gmem_tile2_va<A8XX>(0x2000u) == 0x2000u);
 
 #if NM_PM4_ENABLE_A8XX
-    const uint32_t a830 = NM_ADRENO830_CHIP_ID;
+    const uint32_t a830 = NM_TEST_A8XX_CHIP_ID;
     uint32_t d[16];
 
     // 3. UBWC 4 BGRA8 and Depth32F (golden A @ 0x105336000: flag plane, then pixels at +4 KiB):
@@ -2462,7 +2470,7 @@ void test_phase3_layer2_gmem_binning_and_resolve(const char *rd_gmem_path) {
     {
         // Bring-up builds: the same two GMEM passes for Adreno 830 (<rd_gmem>.a830).
         NmPm4SegmentedResult r8{};
-        NmPm4EmitConfig cfg8{16384, 256, 1024, 128, NM_ADRENO830_CHIP_ID};
+        NmPm4EmitConfig cfg8{16384, 256, 1024, 128, NM_TEST_A8XX_CHIP_ID};
         assert(nm_pm4_a740_emit_batch(batch.data(), batch.size(), as_gen, &cfg8, &r8) == NM_EMIT_OK);
         check_a830_bin_size_regs(r8.words, r8.word_count, true);
         check_a830_gmem_carveouts(r8.words, r8.word_count, true);
@@ -2470,7 +2478,7 @@ void test_phase3_layer2_gmem_binning_and_resolve(const char *rd_gmem_path) {
         if (rd_gmem_path) {
             const std::string rd8 = std::string(rd_gmem_path) + ".a830";
             assert(nm_pm4_a740_write_rd_for_chip(&r8, 0x000000010C000000ULL, rd8.c_str(),
-                                                 NM_ADRENO830_CHIP_ID) == NM_EMIT_OK);
+                                                 NM_TEST_A8XX_CHIP_ID) == NM_EMIT_OK);
         }
         nm_pm4_a740_result_free(&r8);
         std::printf("PASS: A830 GMEM passes emit with A8XX bin size registers, GMEM carve-outs and gen8 draw state\n");
@@ -2480,7 +2488,7 @@ void test_phase3_layer2_gmem_binning_and_resolve(const char *rd_gmem_path) {
         // A830 GMEM tile planner (12 MiB GMEM -> 0x9CC000 usable, tile_max 16416x16384) & LRZ active slots.
         assert(nm_pm4_lrz_active_slots(NM_ADRENO740_CHIP_ID) == 12u);
         assert(nm_pm4_lrz_active_slots(NM_ADRENO750_CHIP_ID) == 8u);
-        assert(nm_pm4_lrz_active_slots(NM_ADRENO830_CHIP_ID) == 8u);
+        assert(nm_pm4_lrz_active_slots(NM_TEST_A8XX_CHIP_ID) == 8u);
 
         auto make_bgra8_rp = [](uint32_t w, uint32_t h) {
             NmRenderPassBeginPayload p{};
@@ -2504,22 +2512,23 @@ void test_phase3_layer2_gmem_binning_and_resolve(const char *rd_gmem_path) {
         const NmRenderPassBeginPayload rp_hd = make_bgra8_rp(1920u, 1080u);
         NmA740GmemTilePlan plan7{}, plan8{};
         assert(nm_a740_plan_gmem_tiles_mrt_for_chip(NM_ADRENO740_CHIP_ID, &rp_hd, nullptr, 0u, &plan7) == NM_EMIT_OK);
-        assert(nm_a740_plan_gmem_tiles_mrt_for_chip(NM_ADRENO830_CHIP_ID, &rp_hd, nullptr, 0u, &plan8) == NM_EMIT_OK);
+        assert(nm_a740_plan_gmem_tiles_mrt_for_chip(NM_TEST_A8XX_CHIP_ID, &rp_hd, nullptr, 0u, &plan8) == NM_EMIT_OK);
         assert(plan7.total_tiles > 1u);
         assert(plan8.total_tiles == 1u && plan8.bin_w == 1920u && plan8.bin_h == 1088u);
-        assert(plan8.gmem_bytes_used <= NM_A830_GMEM_USABLE_BYTES);
+        const uint32_t usable8 = NM_TEST_A8XX_CHIP_ID == NM_ADRENO840_CHIP_ID ? NM_A840_GMEM_USABLE_BYTES : NM_A830_GMEM_USABLE_BYTES;
+        assert(plan8.gmem_bytes_used <= usable8);
 
         const NmRenderPassBeginPayload rp_wide = make_bgra8_rp(2400u, 32u);
         NmA740GmemTilePlan plan_wide{};
-        assert(nm_a740_plan_gmem_tiles_mrt_for_chip(NM_ADRENO830_CHIP_ID, &rp_wide, nullptr, 0u, &plan_wide) == NM_EMIT_OK);
+        assert(nm_a740_plan_gmem_tiles_mrt_for_chip(NM_TEST_A8XX_CHIP_ID, &rp_wide, nullptr, 0u, &plan_wide) == NM_EMIT_OK);
         assert(plan_wide.total_tiles == 1u && plan_wide.bin_w == 2400u && plan_wide.bin_h == 32u);
 
         const NmRenderPassBeginPayload rp_pad = make_bgra8_rp(3392u, 2400u);
         NmA740GmemTilePlan plan_pad7{}, plan_pad8{};
         assert(nm_a740_plan_gmem_tiles_mrt_for_chip(NM_ADRENO740_CHIP_ID, &rp_pad, nullptr, 0u, &plan_pad7) == NM_EMIT_OK);
-        assert(nm_a740_plan_gmem_tiles_mrt_for_chip(NM_ADRENO830_CHIP_ID, &rp_pad, nullptr, 0u, &plan_pad8) == NM_EMIT_OK);
+        assert(nm_a740_plan_gmem_tiles_mrt_for_chip(NM_TEST_A8XX_CHIP_ID, &rp_pad, nullptr, 0u, &plan_pad8) == NM_EMIT_OK);
         assert(plan_pad8.total_tiles < plan_pad7.total_tiles);
-        assert(plan_pad8.gmem_bytes_used <= NM_A830_GMEM_USABLE_BYTES);
+        assert(plan_pad8.gmem_bytes_used <= usable8);
     }
     {
         // LRZ buffer layout per chip (Mesa fdl6_lrz_layout_init<CHIP>; 1920x1080 D32F, 1x, 1 layer).
@@ -2566,7 +2575,7 @@ void test_phase3_layer2_gmem_binning_and_resolve(const char *rd_gmem_path) {
         // align(10 * 8, 64) = 128 and a slice pitch of 9 * 16 * 128 * 2 = 0x9000 bytes; three slices
         // make a 0x1B000-byte layer. Turnip tu6_emit_lrz_buffer<A8XX> adds GRAS_LRZ_BUFFER_SLICE_PITCH,
         // and the 0x7F40-byte fd_lrzfc_layout<A8XX> must fit after both buffers.
-        const std::vector<uint32_t> w8 = run_lrz(NM_ADRENO830_CHIP_ID, 0x36000u + 0x7F40u, act);
+        const std::vector<uint32_t> w8 = run_lrz(NM_TEST_A8XX_CHIP_ID, 0x36000u + 0x7F40u, act);
         assert(act);
         assert(one(w8, GRAS_LRZ_BUFFER_PITCH(A8XX, .pitch = 256u, .array_pitch = 0x1B000u).reg) ==
                static_cast<uint32_t>(GRAS_LRZ_BUFFER_PITCH(A8XX, .pitch = 256u, .array_pitch = 0x1B000u).value));
@@ -2577,7 +2586,7 @@ void test_phase3_layer2_gmem_binning_and_resolve(const char *rd_gmem_path) {
                static_cast<uint32_t>(GRAS_LRZ_CB_CNTL(A8XX, .double_buffer_pitch = 0x1B000u).value));
         assert(one(w8, __GRAS_LRZ_BUFFER_BASE<A8XX>({}).reg) == static_cast<uint32_t>(lrz_va));
         assert(one(w8, fc_reg) == static_cast<uint32_t>(lrz_va + 0x36000u));
-        (void)run_lrz(NM_ADRENO830_CHIP_ID, 0x36000u + 0x7F40u - 1u, act);
+        (void)run_lrz(NM_TEST_A8XX_CHIP_ID, 0x36000u + 0x7F40u - 1u, act);
         assert(!act);
         std::printf("PASS: LRZ buffer layout per chip (A830 gen8 per-slice layout + GRAS_LRZ_BUFFER_SLICE_PITCH)\n");
 #else
@@ -2626,7 +2635,7 @@ void test_phase3_layer2_gmem_binning_and_resolve(const char *rd_gmem_path) {
         assert(wfi7_n >= 1u && wfi7_at + 1u < o7.size() && o7[wfi7_at + 1u].first == CP_MEM_TO_MEM);
         assert(find_op(o7, CP_BARRIER).first == 0u);
 #if NM_PM4_ENABLE_A8XX
-        const auto o8 = run_oq(NM_ADRENO830_CHIP_ID);
+        const auto o8 = run_oq(NM_TEST_A8XX_CHIP_ID);
         const auto [wfi8_n, wfi8_at] = find_op(o8, CP_WAIT_FOR_IDLE);
         const auto [bar8_n, bar8_at] = find_op(o8, CP_BARRIER);
         assert(wfi8_n == wfi7_n && bar8_n == 1u && bar8_at == wfi8_at + 1u && o8[bar8_at].second == 1u);
@@ -3415,7 +3424,7 @@ void test_phase3_layer3_ubwc4_layout_gmem_and_transitions(const char *rd_ubwc_pa
         // GMEM UBWC color+depth LOAD+STORE, SYSMEM UBWC clear+draw, UBWC->LINEAR decompress)
         // for Adreno 830 (<rd_ubwc>.a830) and verify A8XX register invariants + flag addresses.
         NmPm4EmitConfig cfg8 = cfg;
-        cfg8.chip_id = NM_ADRENO830_CHIP_ID;
+        cfg8.chip_id = NM_TEST_A8XX_CHIP_ID;
         NmPm4SegmentedResult r8{};
         assert(nm_pm4_a740_emit_batch(batch.data(), batch.size(), as_gen, &cfg8, &r8) == NM_EMIT_OK);
         assert_no_non_context_reg_in_crb_and_ccu_cntl_wfi(r8.words, r8.word_count, false);
@@ -3432,7 +3441,7 @@ void test_phase3_layer3_ubwc4_layout_gmem_and_transitions(const char *rd_ubwc_pa
         if (rd_ubwc_path) {
             const std::string rd8 = std::string(rd_ubwc_path) + ".a830";
             assert(nm_pm4_a740_write_rd_for_chip(
-                       &r8, 0x0000000115000000ULL, rd8.c_str(), NM_ADRENO830_CHIP_ID) == NM_EMIT_OK);
+                       &r8, 0x0000000115000000ULL, rd8.c_str(), NM_TEST_A8XX_CHIP_ID) == NM_EMIT_OK);
         }
         nm_pm4_a740_result_free(&r8);
         std::printf("PASS: A830 UBWC clear/compress/GMEM/SYSMEM/decompress emit cleanly\n");
@@ -3780,7 +3789,7 @@ void test_phase3_layer5_msaa4x_resolve_and_16_viewports(const char *rd_msaa_vp16
         // Bring-up builds: emit the MSAA4x + UBWC resolve + 16-viewport + EDR GMEM CP_BLIT
         // resolve batch for Adreno 830 (<rd_msaa_vp16>.a830).
         NmPm4EmitConfig cfg8 = cfg;
-        cfg8.chip_id = NM_ADRENO830_CHIP_ID;
+        cfg8.chip_id = NM_TEST_A8XX_CHIP_ID;
         NmPm4SegmentedResult r8{};
         assert(nm_pm4_a740_emit_batch(batch.data(), batch.size(), as_gen, &cfg8, &r8) == NM_EMIT_OK);
         assert_no_non_context_reg_in_crb_and_ccu_cntl_wfi(r8.words, r8.word_count, false);
@@ -3798,7 +3807,7 @@ void test_phase3_layer5_msaa4x_resolve_and_16_viewports(const char *rd_msaa_vp16
         if (rd_msaa_vp16_path) {
             const std::string rd8 = std::string(rd_msaa_vp16_path) + ".a830";
             assert(nm_pm4_a740_write_rd_for_chip(
-                       &r8, 0x0000000121000000ULL, rd8.c_str(), NM_ADRENO830_CHIP_ID) == NM_EMIT_OK);
+                       &r8, 0x0000000121000000ULL, rd8.c_str(), NM_TEST_A8XX_CHIP_ID) == NM_EMIT_OK);
         }
         nm_pm4_a740_result_free(&r8);
         std::printf("PASS: A830 MSAA4x UBWC resolve, 16 viewports, and bare-offset TILE6_2 GMEM resolve emit cleanly\n");
@@ -6639,13 +6648,13 @@ void test_audit_v6_pass_a_regressions() {
     //    Adreno 830 (bring-up builds) has no double threadsize: bit 1 is refused, THREAD64 is the
     //    only size, and A8XX SP_PS_WAVE_CNTL has no THREADSIZE bit at all.
 #if NM_PM4_ENABLE_A8XX
-    const uint32_t ts_chips[] = {NM_ADRENO740_CHIP_ID, NM_ADRENO830_CHIP_ID};
+    const uint32_t ts_chips[] = {NM_ADRENO740_CHIP_ID, NM_TEST_A8XX_CHIP_ID};
 #else
     const uint32_t ts_chips[] = {NM_ADRENO740_CHIP_ID};
 #endif
     for (const uint32_t ts_chip : ts_chips)
     for (int want_128 = 0; want_128 <= 1; ++want_128) {
-        const bool a8xx = ts_chip == NM_ADRENO830_CHIP_ID;
+        const bool a8xx = ts_chip == NM_TEST_A8XX_CHIP_ID;
         nm::pm4::IbLimits lim{};
         lim.emit_ib1_preamble = false;
         lim.chip_id = ts_chip;
@@ -9988,7 +9997,7 @@ void test_nm04a_unaligned_gmem_preload_sds_and_no_reloc_tables(const char *rd_sd
             uint32_t w8[512]{};
             uint32_t n8 = 0u;
             const NmEmitStatus st8 = nm_pm4_a740_compile_pso_draw_state_for_chip(
-                NM_ADRENO830_CHIP_ID, &pso, nullptr, nullptr, nullptr, w8, 512u, &n8);
+                NM_TEST_A8XX_CHIP_ID, &pso, nullptr, nullptr, nullptr, w8, 512u, &n8);
 #if NM_PM4_ENABLE_A8XX
             assert(st8 == NM_EMIT_OK && n8 > 0u);
             const std::vector<uint32_t> rb_mrt0 = reg_writes(w8, n8, REG_A6XX_RB_MRT_CONTROL(0));
@@ -10003,7 +10012,7 @@ void test_nm04a_unaligned_gmem_preload_sds_and_no_reloc_tables(const char *rd_sd
             }
             uint32_t b8[512]{};
             uint32_t bn8 = 0u;
-            assert(nm_pm4_a740_compile_pso_draw_state_binning_for_chip(NM_ADRENO830_CHIP_ID, &pso, nullptr,
+            assert(nm_pm4_a740_compile_pso_draw_state_binning_for_chip(NM_TEST_A8XX_CHIP_ID, &pso, nullptr,
                                                                        nullptr, nullptr, b8, 512u,
                                                                        &bn8) == bin_legacy_st);
             std::printf("PASS: PSO draw state compiles per chip (A740/A750 legacy words, A830 A8XX state)\n");
@@ -10015,9 +10024,9 @@ void test_nm04a_unaligned_gmem_preload_sds_and_no_reloc_tables(const char *rd_sd
             // emit entry points accept.
             assert(nm_pm4_a740_supports_chip(NM_ADRENO740_CHIP_ID) == 1u);
             assert(nm_pm4_a740_supports_chip(NM_ADRENO750_CHIP_ID) == 1u);
-            assert(nm_pm4_a740_supports_chip(NM_ADRENO830_CHIP_ID) == (NM_PM4_ENABLE_A8XX ? 1u : 0u));
+            assert(nm_pm4_a740_supports_chip(NM_TEST_A8XX_CHIP_ID) == (NM_PM4_ENABLE_A8XX ? 1u : 0u));
             assert(nm_pm4_a740_supports_chip(0u) == 0u && nm_pm4_a740_supports_chip(0x12345678u) == 0u);
-            assert((nm_pm4_a740_supports_chip(NM_ADRENO830_CHIP_ID) != 0u) == (st8 == NM_EMIT_OK));
+            assert((nm_pm4_a740_supports_chip(NM_TEST_A8XX_CHIP_ID) != 0u) == (st8 == NM_EMIT_OK));
         }
 
         // Verify ZERO forbidden/dynamic registers appear in the compiled SDS segment!
@@ -16087,7 +16096,7 @@ void test_pr71_fastsync_a740_vsc_gate_and_etc2_astc() {
             cfg8.max_bo_refs_per_ib = 256u;
             cfg8.max_relocs_per_ib = 1024u;
             cfg8.max_segments = 128u;
-            cfg8.chip_id = NM_ADRENO830_CHIP_ID;
+            cfg8.chip_id = NM_TEST_A8XX_CHIP_ID;
             cfg8.flags = NM_PM4_EMIT_FLAG_GMEM_IB2 | NM_PM4_EMIT_FLAG_NO_RELOC_TABLES;
             cfg8.lrz_scratch_va = 0x00000001B0000000ULL;
             cfg8.lrz_scratch_bytes = NM_PM4_LRZ_MAX_SLOTS * 1024u * 1024u;
@@ -16116,7 +16125,7 @@ void test_pr71_fastsync_a740_vsc_gate_and_etc2_astc() {
             }
             if (const char *vsc_rd = std::getenv("NM_A830_VSC_RD_OUT"); vsc_rd && vsc_rd[0]) {
                 assert(nm_pm4_a740_write_rd_for_chip(&res8, 0x0000000125000000ULL, vsc_rd,
-                                                     NM_ADRENO830_CHIP_ID) == NM_EMIT_OK);
+                                                     NM_TEST_A8XX_CHIP_ID) == NM_EMIT_OK);
             }
             nm_pm4_a740_result_free(&res8);
             std::printf("PASS: A830 4K GMEM HW-VSC + Concurrent Binning + LRZ + Concurrent Resolve\n");
@@ -16734,7 +16743,7 @@ void test_vsc_binning_vs_only_earlypreamble_epilogue_and_fence() {
         //     ABS_MASK in dword 0 and the absolute slot mask in dword 1 (Turnip tu6_emit_tile_select).
         {
             IbLimits lim8 = lim;
-            lim8.chip_id = NM_ADRENO830_CHIP_ID;
+            lim8.chip_id = NM_TEST_A8XX_CHIP_ID;
             IbWriter w(lim8);
             assert(w.ensure_budget(256u, 0u, 0u, NM_IB_SEG_CONTAINS_RENDER_PASS) == NM_EMIT_OK);
             assert(emit_gmem_tile_begin(w, rp, plan, 0u, 0u, 0u, 0u, 0u, false, nullptr, &vsc) == NM_EMIT_OK);
@@ -17161,7 +17170,7 @@ int main(int argc, char **argv) {
         // Bring-up builds: same compute + blit batch emitted for Adreno 830, written next to the
         // A740 capture as <full_rd>.a830 for `cffdump` A8XX decoding.
         const std::string a830_rd = full_rd ? std::string(full_rd) + ".a830" : std::string();
-        test_compute_and_blit_full_rd(full_rd ? a830_rd.c_str() : nullptr, NM_ADRENO830_CHIP_ID);
+        test_compute_and_blit_full_rd(full_rd ? a830_rd.c_str() : nullptr, NM_TEST_A8XX_CHIP_ID);
         std::printf("PASS: A830 compute + blit batch emits%s\n", full_rd ? " (rd written)" : "");
     }
 #endif
@@ -18343,7 +18352,7 @@ int main(int argc, char **argv) {
             // A830: gen8 has no START_OFFSET_TEXELS; the buffer source takes the unaligned byte address
             // instead (Turnip r2d_src_buffer_unaligned<A8XX>), where A740 aligns it down to 64 B.
             nm::pm4::IbLimits lim8 = lim;
-            lim8.chip_id = NM_ADRENO830_CHIP_ID;
+            lim8.chip_id = NM_TEST_A8XX_CHIP_ID;
             const uint32_t reg_tpl_blt8 = TPL1_A2D_BLT_CNTL(A8XX, .type = A6XX_TEX_2D).reg;
             const uint32_t reg_src_base8 = __TPL1_A2D_SRC_TEXTURE_BASE<A8XX>({}).reg;
             const std::pair<const std::vector<uint8_t> *, uint64_t> a830_cases[] = {

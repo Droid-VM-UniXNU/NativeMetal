@@ -9971,19 +9971,19 @@ fn single_draw_load_store_prefers_sysmem(
     has_fb_fetch_barrier: bool,
 ) -> bool {
     use native_metal_schema::{
-        attachment_flags, ImageLayout, PixelFormat, ADRENO750_CHIP_ID, ADRENO830_CHIP_ID,
+        attachment_flags, ImageLayout, PixelFormat, ADRENO750_CHIP_ID,
     };
     if samples != 1 {
         return false;
     }
     let is_a750 = chip_id == ADRENO750_CHIP_ID;
-    let is_a830 = chip_id == ADRENO830_CHIP_ID;
+    let is_a8xx = native_metal_schema::is_a8xx_adreno_chip(chip_id);
     // Mesa Turnip tu_autotune (BANDWIDTH): on Adreno 750 (3 MiB Color CCU) and Adreno 830
     // (6 x 128 KiB = 768 KiB Color CCU), a 1-draw multi-tile color-only pass (no DS, no MSAA,
     // no resolve, no FB-fetch, MRT 1..=4, StoreAction::Store, LoadAction::DontCare/Load) writes
     // each pixel at most once. Direct SYSMEM avoids N tile loops, the full-screen GMEM->DRAM
     // resolve pass, and CCU SYSMEM<->GMEM mode-switch flushes between post-processing & compute.
-    if (is_a750 || is_a830)
+    if (is_a750 || is_a8xx)
         && draw_count == 1
         && tiles > 1
         && !has_fb_fetch_barrier
@@ -10074,7 +10074,7 @@ fn single_draw_load_store_prefers_sysmem(
             // Adreno 830 has 6 x 128 KiB = 768 KiB SYSMEM Color CCU (196,608 px at 4 Bpp):
             // keep tiny UI passes inside Color CCU to avoid SYSMEM<->GMEM mode-switch flushes,
             // while letting larger passes exploit A830's 12 MiB on-chip GMEM.
-            if is_a830 && pass_pixels <= 196_608 && draw_count >= 1 && draw_count <= 8 {
+            if is_a8xx && pass_pixels <= 196_608 && draw_count >= 1 && draw_count <= 8 {
                 return true;
             }
             if rp.render_width <= 256
@@ -10085,7 +10085,7 @@ fn single_draw_load_store_prefers_sysmem(
             {
                 return true;
             }
-        } else if ((is_a750 && pass_pixels <= 393_216) || (is_a830 && pass_pixels <= 196_608))
+        } else if ((is_a750 && pass_pixels <= 393_216) || (is_a8xx && pass_pixels <= 196_608))
             && tiles == 1
             && draw_count >= 1
             && draw_count <= 6
@@ -10106,7 +10106,7 @@ fn single_draw_load_store_prefers_sysmem(
     // in RenderMode::Gmem so pm4-a740 can inspect the exact scissor-clipped draw area: small UI
     // overlays demote back to SYSMEM there, while large frosted-glass composites (>=1.5M px) stay
     // in on-chip 3 MiB GMEM instead of overflowing 3 MiB CCU + 8 MiB LLCC on every FB-fetch barrier.
-    let is_linear_heavy_fb_candidate = (is_a750 || is_a830)
+    let is_linear_heavy_fb_candidate = (is_a750 || is_a8xx)
         && c0_layout == ImageLayout::Linear as u16
         && rp.depth_stencil_attachment.is_none()
         && has_fb_fetch_barrier
@@ -10120,7 +10120,7 @@ fn single_draw_load_store_prefers_sysmem(
         && draw_count >= 1
         && if is_a750 {
             draw_count <= 96 && !is_linear_heavy_fb_candidate
-        } else if is_a830 {
+        } else if is_a8xx {
             draw_count <= 64 && !is_linear_heavy_fb_candidate
         } else {
             draw_count <= 16 && !has_fb_fetch_barrier

@@ -833,6 +833,7 @@ private:
     // SP_UPDATE_CNTL + WFI (A740/A750: raw magic + non-context regs; A8XX: Turnip
     // tu6_init_static_regs<A8XX>, non-context regs are KMD-owned on gen8).
     NmEmitStatus emit_a7xx_static_regs();
+    NmEmitStatus emit_a750_br_static_regs();
     NmEmitStatus emit_a8xx_static_regs();
     template <chip CHIP> NmEmitStatus emit_a750_vpc_attr_buf_for(bool gmem, bool already_both_threads);
     template <chip CHIP> NmEmitStatus emit_compute_pipeline_state_for(const PersistentComputeState &state);

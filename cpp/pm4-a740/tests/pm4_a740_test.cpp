@@ -412,17 +412,37 @@ void test_unsupported_chip_rejected() {
         nm::pm4::SegmentedBatch output;
         assert(nm::pm4::emit_command_batch(blob.data(), blob.size(), gen, limits, output) == NM_EMIT_OK);
         assert(!output.words.empty());
+    }
+    // The static registers at the start of an IB1, on both chips.
+    for (const uint32_t chip : {NM_ADRENO740_CHIP_ID, NM_ADRENO750_CHIP_ID}) {
+        nm::pm4::IbLimits limits{};
+        limits.chip_id = chip;
+        nm::pm4::IbWriter w(limits);
+        assert(w.ensure_budget(128u, 0u, 0u, NM_IB_SEG_CONTAINS_RENDER_PASS) == NM_EMIT_OK);
+        assert(w.ensure_a740_3d_static_init() == NM_EMIT_OK);
+        nm::pm4::SegmentedBatch batch{};
+        assert(w.finish(batch) == NM_EMIT_OK);
         // The registers KGSL protects on the Adreno 750: a write from a command buffer stops its CP.
-        bool wrote_protected = false;
-        for (size_t i = 0; i < output.words.size();) {
-            const uint32_t h = output.words[i], type = h >> 28, count = type == 4u ? (h & 0x7fu) : (h & 0x3fffu);
+        // And the CCU's static registers, which only the BR thread has: on the Adreno 750 never written while both threads run.
+        bool wrote_protected = false, both_threads = false;
+        unsigned ccu_writes = 0;
+        for (size_t i = 0; i < batch.words.size();) {
+            const uint32_t h = batch.words[i], type = h >> 28, count = type == 4u ? (h & 0x7fu) : (h & 0x3fffu);
             assert(type == 4u || type == 7u);
             if (type == 4u) {
                 const uint32_t first = (h >> 8) & 0x3ffffu;
                 for (const uint32_t reg : {0xb602u, 0x8e79u}) wrote_protected |= reg >= first && reg < first + count;
+                for (const uint32_t reg : {0x8e06u, 0x8e07u}) {
+                    if (reg < first || reg >= first + count) continue;
+                    ccu_writes++;
+                    assert(!(both_threads && chip == NM_ADRENO750_CHIP_ID));
+                }
+            } else if (((h >> 16) & 0x7fu) == CP_THREAD_CONTROL) {
+                both_threads = (batch.words[i + 1] & 3u) == CP_SET_THREAD_BOTH;
             }
             i += 1u + count;
         }
+        assert(ccu_writes == 2);
         assert(wrote_protected == !(NM_PM4_KGSL_HOST && chip == NM_ADRENO750_CHIP_ID));
     }
     std::printf("PASS: %s chip_id rejected with NM_EMIT_ERR_UNSUPPORTED_FEATURE; A740/A750 emit\n",
